@@ -23,6 +23,18 @@
         dest: "{{ woodpecker_dir }}/"
         mode: "0644"
 
+    # The buildx plugin (image builds + pushes) runs BuildKit in a container
+    # of its own, which doesn't see the CA bundle mounted into build
+    # containers. buildx reads this default config when it creates a builder
+    # and copies the CA file it names into the BuildKit container.
+    - name: BuildKit config for pushes to the Gitea registry
+      ansible.builtin.copy:
+        dest: "{{ woodpecker_dir }}/buildkitd.toml"
+        mode: "0644"
+        content: |
+          [registry."{{ gitea_host }}"]
+            ca = ["/etc/ssl/certs/ca-certificates.crt"]
+
     - name: .env
       vars:
         oauth: "{{ oauth_raw.content | b64decode | from_json }}"
@@ -40,6 +52,7 @@
           WOODPECKER_PLUGINS_PRIVILEGED={{ woodpecker_plugins_privileged | join(',') }}
           WOODPECKER_MAX_WORKFLOWS={{ woodpecker_max_workflows }}
           TLS_DIR={{ tls_dir }}
+          WOODPECKER_DIR={{ woodpecker_dir }}
       no_log: true
 
     - name: Start Woodpecker

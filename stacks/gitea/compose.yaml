@@ -15,8 +15,14 @@ services:
       GITEA__service__DISABLE_REGISTRATION: "true"
       # Container registry (on by default; stated here so it's visible)
       GITEA__packages__ENABLED: "true"
-      # Webhooks go to Woodpecker, which resolves to Traefik on the proxy network
-      GITEA__webhook__ALLOWED_HOST_LIST: ${WOODPECKER_HOST}
+      # Webhooks go to Woodpecker, which resolves to Traefik on the proxy
+      # network. Gitea 28 wants the private IP range itself, not only the
+      # name: allow just the proxy network (gitea.yml reads its subnet), not
+      # "private", which would also open the whole LAN to outgoing requests.
+      GITEA__security__ALLOWED_HOST_LIST: ${PROXY_SUBNETS}
+      # lax (Gitea's default, stated to silence its warning): public hosts
+      # stay allowed, e.g. webhooks to a chat service; private ones only if listed.
+      GITEA__security__EGRESS_MODE: lax
       # Trust the private CA in addition to the system CAs (Go reads SSL_CERT_DIR)
       SSL_CERT_DIR: /etc/ssl/certs:/etc/stack-tls
     volumes:

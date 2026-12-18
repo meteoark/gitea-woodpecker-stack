@@ -43,7 +43,10 @@ services:
       # ...and get the host's CA bundle, which includes the private CA
       # (traefik.yml runs update-ca-certificates). The path is the standard
       # one on Alpine, Debian and Ubuntu images; it hides the image's own copy.
-      WOODPECKER_BACKEND_DOCKER_VOLUMES: /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro
+      # Plus buildx's default BuildKit config (woodpecker.yml), so the buildx
+      # plugin's BuildKit container trusts the CA for registry pushes.
+      WOODPECKER_BACKEND_DOCKER_VOLUMES: >-
+        /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro,${WOODPECKER_DIR}/buildkitd.toml:/root/.docker/buildx/buildkitd.default.toml:ro
     volumes:
       - woodpecker-agent:/etc/woodpecker
       - /var/run/docker.sock:/var/run/docker.sock

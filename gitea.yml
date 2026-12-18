@@ -24,6 +24,16 @@
         dest: "{{ gitea_dir }}/"
         mode: "0644"
 
+    # Gitea 28 blocks outgoing requests to private addresses unless their IP
+    # range is allowed explicitly; a host name is not enough. Webhooks go to
+    # Woodpecker through Traefik, whose address is on the proxy network.
+    - name: Address range of the proxy network (for webhooks)
+      ansible.builtin.command: >-
+        docker network inspect proxy --format
+        '{% raw %}{{ range .IPAM.Config }}{{ .Subnet }} {{ end }}{% endraw %}'
+      register: proxy_net
+      changed_when: false
+
     - name: .env
       ansible.builtin.copy:
         dest: "{{ gitea_dir }}/.env"
@@ -34,6 +44,7 @@
           WOODPECKER_HOST={{ woodpecker_host }}
           TLS_DIR={{ tls_dir }}
           TZ={{ timezone }}
+          PROXY_SUBNETS={{ proxy_net.stdout.split() | join(',') }}
 
     - name: Start Gitea
       community.docker.docker_compose_v2:
