@@ -1,0 +1,152 @@
+# Postgres from stacks/postgres: one server, one database and user each for
+# Gitea and Woodpecker. Reachable only on the internal "db" Docker network.
+#   ansible-playbook postgres.yml
+#
+# The users' passwords come from the vault. Each run compares them with the
+# ones Postgres has stored (SCRAM hashes, checked in Python below) and sets
+# them only if they differ, so a password change in the vault is applied and
+# a second run changes nothing.
+- name: Postgres
+  hosts: ci
+  become: true
+
+  vars:
+    psql: docker compose exec -T postgres psql -U postgres -X -v ON_ERROR_STOP=1 -At
+    postgres_databases:   # database = user name
+      - {name: gitea, password: "{{ gitea_db_password | default('') }}"}
+      - {name: woodpecker, password: "{{ woodpecker_db_password | default('') }}"}
+
+  tasks:
+    # They go unquoted into .env files and a connection URL, so only
+    # characters that mean nothing there.
+    - name: Database passwords are set in the vault
+      ansible.builtin.assert:
+        that:
+          - item | default('') is match('^[A-Za-z0-9._~-]{16,}$')
+        fail_msg: >-
+          Missing or invalid in the vault: set postgres_password,
+          gitea_db_password and woodpecker_db_password (see
+          inventory/vault.example.yml), 16+ characters from A-Z a-z 0-9 . _ ~ -
+          (e.g. openssl rand -hex 24).
+        quiet: true
+      loop:
+        - "{{ postgres_password | default('') }}"
+        - "{{ gitea_db_password | default('') }}"
+        - "{{ woodpecker_db_password | default('') }}"
+      no_log: true
+
+    - name: Stack directory
+      ansible.builtin.file:
+        path: "{{ postgres_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Stack files
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/stacks/postgres/"
+        dest: "{{ postgres_dir }}/"
+        mode: "0644"
+
+    - name: .env
+      ansible.builtin.copy:
+        dest: "{{ postgres_dir }}/.env"
+        mode: "0600"
+        content: |
+          POSTGRES_VERSION={{ postgres_version }}
+          POSTGRES_PASSWORD={{ postgres_password }}
+          TZ={{ timezone }}
+      no_log: true
+
+    - name: Start Postgres
+      community.docker.docker_compose_v2:
+        project_src: "{{ postgres_dir }}"
+        state: present
+        pull: missing
+        wait: true          # until the healthcheck passes
+        wait_timeout: 120
+      # Retry: one failed DNS lookup or registry hiccup during the image pull
+      # shouldn't stop the run (seen once on a test VM). Re-running "up" is safe.
+      register: postgres_up
+      until: postgres_up is succeeded
+      retries: 5
+      delay: 10
+
+    # --- Users. Inside the container, psql over the local socket needs no
+    # password (the image allows that); the network needs one.
+    - name: Stored password hashes
+      ansible.builtin.command: >-
+        {{ psql }} -c "SELECT rolname || ' ' || coalesce(rolpassword, '')
+        FROM pg_authid WHERE rolname IN ('gitea', 'woodpecker')"
+      args:
+        chdir: "{{ postgres_dir }}"
+      register: role_hashes
+      changed_when: false
+      no_log: true
+
+    # SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>: recompute
+    # StoredKey from the vault password with the same salt and compare.
+    # The password goes in on stdin, never on a command line.
+    - name: Check passwords against the stored hashes
+      vars:
+        stored: "{{ dict(role_hashes.stdout_lines | map('split', ' ', 1) | map('list')) }}"
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import base64, hashlib, hmac, json, sys
+            d = json.load(sys.stdin)
+            try:
+                head, keys = d["hash"].split("$", 1)[1].split("$")
+                iters, salt = head.split(":")
+                stored_key = base64.b64decode(keys.split(":")[0])
+                salted = hashlib.pbkdf2_hmac("sha256", d["password"].encode(),
+                                             base64.b64decode(salt), int(iters))
+                client_key = hmac.new(salted, b"Client Key", "sha256").digest()
+                ok = hmac.compare_digest(hashlib.sha256(client_key).digest(), stored_key)
+            except (ValueError, IndexError):
+                ok = False
+            print("match" if ok else "differs")
+        stdin: "{{ {'hash': stored[item.name] | default(''), 'password': item.password} | to_json }}"
+      loop: "{{ postgres_databases }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: pw_check
+      changed_when: false
+      no_log: true
+
+    # SQL goes in on stdin, so the password stays off command lines (and
+    # Postgres doesn't log statements by default).
+    - name: Create user or set its password
+      when: result.stdout != 'match'
+      ansible.builtin.command:
+        cmd: "{{ psql }}"
+        chdir: "{{ postgres_dir }}"
+        stdin: |
+          SELECT format('CREATE ROLE %I LOGIN', '{{ result.item.name }}')
+          WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{{ result.item.name }}')
+          \gexec
+          ALTER ROLE "{{ result.item.name }}" PASSWORD '{{ result.item.password }}';
+      loop: "{{ pw_check.results }}"
+      loop_control:
+        loop_var: result
+        label: "{{ result.item.name }}"
+      changed_when: true
+      no_log: true
+
+    # CREATE DATABASE can't go in a DO block, hence \gexec: psql runs the
+    # selected statement only if the database is missing and echoes
+    # "CREATE DATABASE" when it does.
+    - name: Databases
+      ansible.builtin.command:
+        cmd: "{{ psql }}"
+        chdir: "{{ postgres_dir }}"
+        stdin: |
+          SELECT format('CREATE DATABASE %I OWNER %I', '{{ item.name }}', '{{ item.name }}')
+          WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '{{ item.name }}')
+          \gexec
+      loop: "{{ postgres_databases }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: dbs
+      changed_when: "'CREATE DATABASE' in dbs.stdout"

@@ -53,6 +53,7 @@
           WOODPECKER_MAX_WORKFLOWS={{ woodpecker_max_workflows }}
           TLS_DIR={{ tls_dir }}
           WOODPECKER_DIR={{ woodpecker_dir }}
+          WOODPECKER_DB_PASSWORD={{ woodpecker_db_password }}
       no_log: true
 
     - name: Start Woodpecker

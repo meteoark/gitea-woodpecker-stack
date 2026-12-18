@@ -59,6 +59,12 @@ traefik_dir: /srv/stacks/traefik
 # Proxies allowed to set X-Forwarded-* headers (none in front by default)
 traefik_trusted_ips: [127.0.0.1/32]
 
+# ---- Postgres (Gitea's and Woodpecker's database) ---------------------------
+# Minor updates (18.x) are a version change and a re-run. A major update
+# (18 -> 19) needs a dump and restore: the data format changes between majors.
+postgres_version: "18.7"            # latest 18.x as of 2026-12-18
+postgres_dir: /srv/stacks/postgres
+
 # ---- Gitea ------------------------------------------------------------------
 gitea_version: "28.5.0"             # latest as of 2026-12-18
 gitea_dir: /srv/stacks/gitea

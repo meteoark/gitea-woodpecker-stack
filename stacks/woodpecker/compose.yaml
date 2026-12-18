@@ -12,6 +12,9 @@ services:
       WOODPECKER_GITEA_SECRET: ${WOODPECKER_GITEA_SECRET}
       WOODPECKER_AGENT_SECRET: ${WOODPECKER_AGENT_SECRET}
       WOODPECKER_PLUGINS_PRIVILEGED: ${WOODPECKER_PLUGINS_PRIVILEGED}
+      # stacks/postgres, on the db network
+      WOODPECKER_DATABASE_DRIVER: postgres
+      WOODPECKER_DATABASE_DATASOURCE: postgres://woodpecker:${WOODPECKER_DB_PASSWORD}@postgres:5432/woodpecker?sslmode=disable
       # Trust the private CA in addition to the system CAs (Go reads SSL_CERT_DIR)
       SSL_CERT_DIR: /etc/ssl/certs:/etc/stack-tls
     volumes:
@@ -20,6 +23,7 @@ services:
     networks:
       - default
       - proxy
+      - db
     labels:
       traefik.enable: "true"
       traefik.docker.network: proxy
@@ -57,4 +61,6 @@ volumes:
 
 networks:
   proxy:
+    external: true
+  db:
     external: true

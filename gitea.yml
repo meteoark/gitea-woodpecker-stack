@@ -45,6 +45,8 @@
           TLS_DIR={{ tls_dir }}
           TZ={{ timezone }}
           PROXY_SUBNETS={{ proxy_net.stdout.split() | join(',') }}
+          GITEA_DB_PASSWORD={{ gitea_db_password }}
+      no_log: true
 
     - name: Start Gitea
       community.docker.docker_compose_v2:

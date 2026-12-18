@@ -296,6 +296,11 @@ else
     echo "gitea_admin_password: '$gitea_pw'"
     echo "woodpecker_agent_secret: '$(openssl rand -hex 32)'"
     echo
+    echo "# Postgres: superuser, and the users Gitea and Woodpecker log in with"
+    echo "postgres_password: '$(openssl rand -hex 24)'"
+    echo "gitea_db_password: '$(openssl rand -hex 24)'"
+    echo "woodpecker_db_password: '$(openssl rand -hex 24)'"
+    echo
     echo "# Traefik dashboard login: admin / $traefik_pw"
     echo "traefik_dashboard_users: '$traefik_line'"
   } | ansible-vault encrypt --output "$host_dir/vault.yml" - >/dev/null \

@@ -1,0 +1,35 @@
+services:
+  postgres:
+    image: postgres:${POSTGRES_VERSION}
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ}
+      # Superuser password. Read only when the data volume is first created;
+      # changing it later has no effect (postgres.yml manages the app users).
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    # Postgres 18+ keeps its data in a version folder under this path
+    # (/var/lib/postgresql/18/docker), so the volume goes here, not on .../data.
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    networks:
+      - db
+    # Postgres needs more shared memory than Docker's 64 MB default for
+    # parallel queries on bigger tables.
+    shm_size: 256m
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+volumes:
+  postgres-data:
+
+networks:
+  # Gitea and Woodpecker join this network to reach "postgres:5432".
+  # internal: no route out, and no port on the host: only containers on
+  # this network can reach the database.
+  db:
+    name: db
+    internal: true

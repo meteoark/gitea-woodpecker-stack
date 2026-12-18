@@ -6,7 +6,12 @@ services:
       USER_UID: "1000"
       USER_GID: "1000"
       TZ: ${TZ}
-      GITEA__database__DB_TYPE: sqlite3
+      GITEA__database__DB_TYPE: postgres
+      GITEA__database__HOST: postgres:5432     # stacks/postgres, on the db network
+      GITEA__database__NAME: gitea
+      GITEA__database__USER: gitea
+      GITEA__database__PASSWD: ${GITEA_DB_PASSWORD}
+      GITEA__database__SSL_MODE: disable       # stays inside the internal db network
       GITEA__server__DOMAIN: ${GITEA_HOST}
       GITEA__server__ROOT_URL: https://${GITEA_HOST}/
       # v1: HTTPS only. Git over SSH would need its own port next to the host's sshd.
@@ -30,6 +35,7 @@ services:
       - ${TLS_DIR}/ca.crt:/etc/stack-tls/ca.crt:ro
     networks:
       - proxy
+      - db
     labels:
       traefik.enable: "true"
       traefik.docker.network: proxy
@@ -42,4 +48,6 @@ volumes:
 
 networks:
   proxy:
+    external: true
+  db:
     external: true

@@ -2,7 +2,7 @@
 
 Ansible that turns a fresh Linux server into a self-hosted git + CI box:
 
-**Docker → Traefik → Gitea → Woodpecker CI**, with HTTPS from your own private CA.
+**Docker → Traefik → Postgres → Gitea → Woodpecker CI**, with HTTPS from your own private CA.
 
 > Status: work in progress. Not yet tested end to end.
 
@@ -23,6 +23,12 @@ All three go through Traefik on ports 80/443 of the server. The playbook
 creates the OAuth app in Gitea that Woodpecker logs in with, and a Gitea token
 that every pipeline can use (see [Pipelines: the `gitea_token`
 secret](#pipelines-the-gitea_token-secret)).
+
+Gitea and Woodpecker keep their data in one Postgres server (a database and
+user each). It has no port on the host: only containers on the internal `db`
+Docker network reach it. Minor Postgres updates (18.x) are a version change
+in `inventory/group_vars/all.yml` and a re-run; a major update (18 → 19)
+needs a dump and restore, which the playbook does not do.
 
 ## HTTPS: your own CA
 
