@@ -1,0 +1,80 @@
+# An OAuth app in Gitea (owned by gitea_admin_user) that another service logs
+# in with. Gitea shows the client secret only once, at creation, so it's kept
+# in oauth_file (0600, JSON with client_id and client_secret). If that file is
+# lost, or the app no longer matches it, the app is recreated.
+# Needs: oauth_app_name, oauth_redirect_uris, oauth_file
+# Sets:  oauth_app (client_id, client_secret)
+- name: Stored OAuth credentials ({{ oauth_app_name }})
+  ansible.builtin.slurp:
+    src: "{{ oauth_file }}"
+  register: oauth_stored
+  failed_when: false
+  no_log: true
+
+- name: OAuth apps of {{ gitea_admin_user }}
+  ansible.builtin.uri:
+    url: "https://{{ gitea_host }}/api/v1/user/applications/oauth2"
+    user: "{{ gitea_admin_user }}"
+    password: "{{ gitea_admin_password }}"
+    force_basic_auth: true
+  register: oauth_apps
+  no_log: true
+
+- name: Compare app and stored credentials ({{ oauth_app_name }})
+  vars:
+    stored: "{{ (oauth_stored.content | b64decode | from_json) if oauth_stored.content is defined else {} }}"
+    apps: "{{ oauth_apps.json | selectattr('name', 'eq', oauth_app_name) | list }}"
+  ansible.builtin.set_fact:
+    oauth_app: "{{ stored }}"
+    oauth_existing: "{{ apps }}"
+    oauth_ok: >-
+      {{ apps | length == 1
+         and apps[0].client_id == stored.client_id | default('')
+         and apps[0].redirect_uris | sort == oauth_redirect_uris | sort }}
+  no_log: true
+
+- name: Delete stale OAuth app ({{ oauth_app_name }})
+  when: not oauth_ok
+  loop: "{{ oauth_existing }}"
+  ansible.builtin.uri:
+    url: "https://{{ gitea_host }}/api/v1/user/applications/oauth2/{{ item.id }}"
+    method: DELETE
+    user: "{{ gitea_admin_user }}"
+    password: "{{ gitea_admin_password }}"
+    force_basic_auth: true
+    status_code: 204
+  changed_when: true
+  no_log: true
+
+- name: Create OAuth app ({{ oauth_app_name }})
+  when: not oauth_ok
+  ansible.builtin.uri:
+    url: "https://{{ gitea_host }}/api/v1/user/applications/oauth2"
+    method: POST
+    user: "{{ gitea_admin_user }}"
+    password: "{{ gitea_admin_password }}"
+    force_basic_auth: true
+    body_format: json
+    body:
+      name: "{{ oauth_app_name }}"
+      redirect_uris: "{{ oauth_redirect_uris }}"
+      confidential_client: true
+    status_code: 201
+  register: oauth_new
+  changed_when: true
+  no_log: true
+
+- name: Store OAuth credentials ({{ oauth_app_name }})
+  when: not oauth_ok
+  block:
+    - name: New credentials ({{ oauth_app_name }})
+      ansible.builtin.set_fact:
+        oauth_app: {client_id: "{{ oauth_new.json.client_id }}", client_secret: "{{ oauth_new.json.client_secret }}"}
+      no_log: true
+
+    - name: Write {{ oauth_file | basename }}
+      ansible.builtin.copy:
+        dest: "{{ oauth_file }}"
+        mode: "0600"
+        content: "{{ oauth_app | to_json }}\n"
+      no_log: true

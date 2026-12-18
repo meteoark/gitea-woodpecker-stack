@@ -1,0 +1,154 @@
+# Monitoring (monitoring.yml, only with monitoring_enabled):
+#   Prometheus  metrics, kept PROMETHEUS_RETENTION
+#   Loki        logs, kept LOKI_RETENTION
+#   Alloy       collects the server's metrics (CPU, memory, disk, network)
+#               and all container + system logs, sends them to the two above
+#   cAdvisor    CPU, memory and network per container
+#   Grafana     https://<grafana_host>: dashboards, log search, alerts to ntfy
+# Only Grafana is reachable from outside (through Traefik). Prometheus reads
+# Traefik, Gitea and Woodpecker over the internal metrics network.
+services:
+  prometheus:
+    image: prom/prometheus:${PROMETHEUS_VERSION}
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION}
+      - --storage.tsdb.retention.size=${PROMETHEUS_RETENTION_SIZE}
+      # Alloy pushes the server's metrics (it runs in the host's network)
+      - --web.enable-remote-write-receiver
+    volumes:
+      # prometheus.yml, plus gitea-token written by monitoring.yml
+      - ./prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    # Only on the server itself, for Alloy (and an SSH tunnel if you want the UI)
+    ports:
+      - "127.0.0.1:9090:9090"
+    networks:
+      - default
+      - metrics
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9090/-/ready"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
+
+  loki:
+    image: grafana/loki:${LOKI_VERSION}
+    restart: unless-stopped
+    command:
+      - -config.file=/etc/loki/loki.yaml
+      - -config.expand-env=true
+    environment:
+      LOKI_RETENTION: ${LOKI_RETENTION}
+    volumes:
+      - ./loki:/etc/loki:ro
+      - loki-data:/loki
+    # Only on the server itself, for Alloy
+    ports:
+      - "127.0.0.1:3100:3100"
+    networks:
+      - default
+      - metrics
+    # No healthcheck: the image has no shell, wget or health command
+
+  # In the host's network and process space, with the root file system
+  # read-only at /host/root: network counters and disk use are the server's,
+  # not the container's. Its own web UI listens on 127.0.0.1 only.
+  alloy:
+    image: grafana/alloy:${ALLOY_VERSION}
+    restart: unless-stopped
+    command:
+      - run
+      - --server.http.listen-addr=127.0.0.1:12345
+      - --storage.path=/var/lib/alloy/data
+      - --disable-reporting
+      - /etc/alloy/config.alloy
+    network_mode: host
+    pid: host
+    environment:
+      # The host's journal folder, chosen by monitoring.yml (persistent or not)
+      JOURNAL_PATH: ${JOURNAL_PATH}
+      TEXTFILE_DIR: /host/root${TEXTFILE_DIR}
+    volumes:
+      - ./alloy:/etc/alloy:ro
+      - alloy-data:/var/lib/alloy/data
+      - /:/host/root:ro,rslave
+      - /etc/machine-id:/etc/machine-id:ro
+      # Container list and logs
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      - prometheus
+      - loki
+
+  cadvisor:
+    image: ghcr.io/google/cadvisor:${CADVISOR_VERSION}
+    restart: unless-stopped
+    command:
+      - --docker_only=true
+      - --housekeeping_interval=30s
+      - --enable_metrics=cpu,memory,network,diskIO,oom_event
+      - --store_container_labels=false
+      - --whitelisted_container_labels=com.docker.compose.project,com.docker.compose.service
+    devices:
+      - /dev/kmsg
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - ${DOCKER_DATA_ROOT}:${DOCKER_DATA_ROOT}:ro
+      - /dev/disk:/dev/disk:ro
+    networks:
+      - metrics
+
+  grafana:
+    image: grafana/grafana:${GRAFANA_VERSION}
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ}
+      # grafana.ini and provisioning/ written by monitoring.yml
+      GF_PATHS_CONFIG: /etc/stack-grafana/grafana.ini
+      GF_PATHS_PROVISIONING: /etc/stack-grafana/provisioning
+      # Login through Gitea and alerts to ntfy go over HTTPS: trust the
+      # private CA too (Go reads SSL_CERT_DIR)
+      SSL_CERT_DIR: /etc/ssl/certs:/etc/stack-tls
+    volumes:
+      - ./grafana:/etc/stack-grafana:ro
+      # Users, alert state (dashboards, data sources and alert rules are
+      # provisioned from the files above)
+      - grafana-data:/var/lib/grafana
+      - ${TLS_DIR}/ca.crt:/etc/stack-tls/ca.crt:ro
+    networks:
+      - proxy
+      - metrics
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: proxy
+      # /metrics is for Prometheus (metrics network), not for the outside
+      traefik.http.routers.grafana.rule: Host(`${GRAFANA_HOST}`) && !Path(`/metrics`)
+      traefik.http.routers.grafana.entrypoints: websecure
+      traefik.http.services.grafana.loadbalancer.server.port: "3000"
+
+volumes:
+  prometheus-data:
+  loki-data:
+  alloy-data:
+  grafana-data:
+
+networks:
+  # Prometheus and Loki: their ports on 127.0.0.1 need a normal network
+  default:
+  proxy:
+    external: true
+  metrics:
+    external: true

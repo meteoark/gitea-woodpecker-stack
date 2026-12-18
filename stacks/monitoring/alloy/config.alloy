@@ -1,0 +1,246 @@
+// Grafana Alloy: the server's metrics, and the logs of all containers and
+// of systemd's journal. Runs in the host's network (stacks/monitoring), so
+// Prometheus and Loki are at 127.0.0.1.
+
+logging {
+  level = "warn"
+}
+
+// ---- The server's metrics (node_exporter, built in) -------------------------
+// The host's root file system is mounted read-only at /host/root.
+prometheus.exporter.unix "host" {
+  rootfs_path    = "/host/root"
+  procfs_path    = "/host/root/proc"
+  sysfs_path     = "/host/root/sys"
+  udev_data_path = "/host/root/run/udev/data"
+
+  filesystem {
+    fs_types_exclude     = "^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tracefs|tmpfs)$"
+    mount_points_exclude = "^/(dev|proc|run|sys|var/lib/docker/.+)($|/)"
+  }
+
+  // Docker's virtual interfaces would count container traffic twice
+  netdev {
+    device_exclude = "^(lo|veth.*|br-.*|docker0)$"
+  }
+
+  // *.prom files other jobs write, e.g. the last successful backup
+  textfile {
+    directory = sys.env("TEXTFILE_DIR")
+  }
+}
+
+// Exporters label their targets job="integrations/<name>": use the usual names
+discovery.relabel "host" {
+  targets = prometheus.exporter.unix.host.targets
+
+  rule {
+    target_label = "job"
+    replacement  = "node"
+  }
+}
+
+prometheus.scrape "host" {
+  targets         = discovery.relabel.host.output
+  job_name        = "node"
+  scrape_interval = "30s"
+  forward_to      = [prometheus.remote_write.local.receiver]
+}
+
+// Alloy's own metrics, including the log line counters made below
+prometheus.exporter.self "alloy" { }
+
+discovery.relabel "alloy" {
+  targets = prometheus.exporter.self.alloy.targets
+
+  rule {
+    target_label = "job"
+    replacement  = "alloy"
+  }
+}
+
+prometheus.scrape "alloy" {
+  targets         = discovery.relabel.alloy.output
+  job_name        = "alloy"
+  scrape_interval = "30s"
+  forward_to      = [prometheus.remote_write.local.receiver]
+}
+
+prometheus.remote_write "local" {
+  endpoint {
+    url = "http://127.0.0.1:9090/api/v1/write"
+  }
+}
+
+// ---- Container logs ----------------------------------------------------------
+discovery.docker "containers" {
+  host = "unix:///var/run/docker.sock"
+}
+
+discovery.relabel "containers" {
+  targets = []
+
+  // Woodpecker's pipeline steps: their logs can hold secrets in clear
+  // text (Woodpecker hides them only in its own UI), and they are in Woodpecker
+  rule {
+    source_labels = ["__meta_docker_container_label_wp_uuid"]
+    regex         = ".+"
+    action        = "drop"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    target_label  = "stack"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+
+  // The name Grafana's Drilldown > Logs lists streams by: <stack>/<service>
+  // (woodpecker/server, woodpecker/agent, gitea/gitea), else the container
+  // name. Without it Loki would use the bare service ("server", "agent").
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "service_name"
+  }
+
+  rule {
+    source_labels = ["stack", "service"]
+    separator     = "/"
+    regex         = "(.+/.+)"
+    target_label  = "service_name"
+  }
+}
+
+loki.source.docker "containers" {
+  host          = "unix:///var/run/docker.sock"
+  targets       = discovery.docker.containers.targets
+  relabel_rules = discovery.relabel.containers.rules
+  labels        = {source = "docker"}
+  forward_to    = [loki.process.docker_level.receiver]
+}
+
+// Every program writes its level differently. The last pattern that matches
+// wins; the result is the label level="error" or "warning" (or none).
+loki.process "docker_level" {
+  forward_to = [loki.process.count.receiver]
+
+  // Gitea: "... [E] message", "[W]"
+  stage.regex {
+    expression = "\\s\\[(?P<lvl>[EWF])\\]\\s"
+  }
+
+  // Traefik (ERR, WRN), Postgres (ERROR:, WARNING:), ntfy (WARN, ERROR)
+  stage.regex {
+    expression = "\\s(?P<lvl>ERR|WRN|FTL|ERROR|WARN|WARNING|FATAL|PANIC)[\\s:]"
+  }
+
+  // logfmt: Prometheus, Loki, Grafana, Alloy
+  stage.regex {
+    expression = "\\blevel=\"?(?P<lvl>[A-Za-z]+)"
+  }
+
+  // JSON: Woodpecker
+  stage.regex {
+    expression = "\"level\":\\s*\"(?P<lvl>[A-Za-z]+)\""
+  }
+
+  stage.template {
+    source   = "level"
+    template = "{{ with .lvl }}{{ $l := ToLower . }}{{ if has $l (list \"e\" \"f\" \"err\" \"error\" \"ftl\" \"fatal\" \"panic\" \"crit\" \"critical\") }}error{{ else if has $l (list \"w\" \"wrn\" \"warn\" \"warning\") }}warning{{ end }}{{ end }}"
+  }
+
+  stage.labels {
+    values = {level = ""}
+  }
+}
+
+// ---- systemd journal (backups, Docker daemon, kernel, ssh, ...) --------------
+loki.relabel "journal" {
+  forward_to = []
+
+  rule {
+    source_labels = ["__journal__systemd_unit"]
+    target_label  = "unit"
+  }
+
+  // Every SSH login (also each Ansible run) is a new session-<n>.scope:
+  // one stream for all of them
+  rule {
+    source_labels = ["unit"]
+    regex         = "session-[0-9]+\\.scope"
+    replacement   = "session.scope"
+    target_label  = "unit"
+  }
+
+  // Name in Drilldown > Logs: the unit, "kernel", or "journal"
+  rule {
+    target_label = "service_name"
+    replacement  = "journal"
+  }
+
+  rule {
+    source_labels = ["__journal__transport"]
+    regex         = "kernel"
+    target_label  = "service_name"
+  }
+
+  rule {
+    source_labels = ["unit"]
+    regex         = "(.+)"
+    target_label  = "service_name"
+  }
+
+  rule {
+    source_labels = ["__journal_priority_keyword"]
+    regex         = "emerg|alert|crit|err|error"
+    replacement   = "error"
+    target_label  = "level"
+  }
+
+  rule {
+    source_labels = ["__journal_priority_keyword"]
+    regex         = "warn|warning"
+    replacement   = "warning"
+    target_label  = "level"
+  }
+}
+
+loki.source.journal "system" {
+  path          = sys.env("JOURNAL_PATH")
+  max_age       = "12h"
+  relabel_rules = loki.relabel.journal.rules
+  labels        = {source = "journal"}
+  forward_to    = [loki.process.count.receiver]
+}
+
+// ---- Count lines by level (for Homepage and the alert rules), then to Loki ---
+// Becomes the metric loki_process_custom_log_lines_total{level=...,container=...}
+loki.process "count" {
+  forward_to = [loki.write.local.receiver]
+
+  stage.metrics {
+    metric.counter {
+      name              = "log_lines_total"
+      description       = "Log lines, labelled like their stream (level: error, warning or none)"
+      match_all         = true
+      action            = "inc"
+      max_idle_duration = "24h"
+    }
+  }
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://127.0.0.1:3100/loki/api/v1/push"
+  }
+}

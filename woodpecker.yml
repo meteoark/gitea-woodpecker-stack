@@ -4,6 +4,10 @@
 - name: Woodpecker
   hosts: ci
   become: true
+
+  vars:
+    grpc_secret_file: "{{ woodpecker_dir }}/grpc-secret"
+
   tasks:
     - name: OAuth credentials from gitea.yml
       ansible.builtin.slurp:
@@ -35,6 +39,20 @@
           [registry."{{ gitea_host }}"]
             ca = ["/etc/ssl/certs/ca-certificates.crt"]
 
+    # Signs the agent's login token. Without a fixed one the server makes a
+    # new one at every start, and the agent stays locked out (retrying for
+    # up to ~15 minutes) after each server restart.
+    - name: Agent token signing secret (made once)
+      ansible.builtin.shell:
+        cmd: umask 077 && openssl rand -hex 32 >{{ grpc_secret_file }}
+        creates: "{{ grpc_secret_file }}"
+
+    - name: Read the agent token signing secret
+      ansible.builtin.slurp:
+        src: "{{ grpc_secret_file }}"
+      register: grpc_secret
+      no_log: true
+
     - name: .env
       vars:
         oauth: "{{ oauth_raw.content | b64decode | from_json }}"
@@ -49,6 +67,7 @@
           WOODPECKER_GITEA_CLIENT={{ oauth.client_id }}
           WOODPECKER_GITEA_SECRET={{ oauth.client_secret }}
           WOODPECKER_AGENT_SECRET={{ woodpecker_agent_secret }}
+          WOODPECKER_GRPC_SECRET={{ grpc_secret.content | b64decode | trim }}
           WOODPECKER_PLUGINS_PRIVILEGED={{ woodpecker_plugins_privileged | join(',') }}
           WOODPECKER_MAX_WORKFLOWS={{ woodpecker_max_workflows }}
           TLS_DIR={{ tls_dir }}
@@ -67,6 +86,7 @@
       until: woodpecker_up is succeeded
       retries: 5
       delay: 10
+      notify: Restart agent
 
     - name: Woodpecker healthy through Traefik
       ansible.builtin.uri:
@@ -77,3 +97,11 @@
       # Traefik returns 404 until the container's healthcheck reports healthy
       retries: 40
       delay: 3
+
+  handlers:
+    # A recreated server may have a new signing secret: the agent logs in again
+    - name: Restart agent
+      ansible.builtin.command: docker compose restart agent
+      args:
+        chdir: "{{ woodpecker_dir }}"
+      changed_when: true

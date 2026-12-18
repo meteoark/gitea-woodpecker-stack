@@ -1,6 +1,7 @@
 # Full server: Docker -> Traefik (private CA cert) -> Postgres -> Gitea -> Woodpecker
 # -> ntfy, then the CI secrets (Gitea and ntfy tokens as Woodpecker global
-# secrets), Homepage and backups (if backup_enabled).
+# secrets), monitoring (if monitoring_enabled), Homepage and backups (if
+# backup_enabled).
 #   ansible-playbook site.yml
 - import_playbook: docker.yml
 - import_playbook: traefik.yml
@@ -9,5 +10,6 @@
 - import_playbook: woodpecker.yml
 - import_playbook: ntfy.yml
 - import_playbook: ci-token.yml
+- import_playbook: monitoring.yml
 - import_playbook: homepage.yml
 - import_playbook: backup.yml

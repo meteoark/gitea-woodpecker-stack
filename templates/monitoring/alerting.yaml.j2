@@ -1,0 +1,130 @@
+# Written by monitoring.yml from templates/monitoring/alerting.yaml.j2:
+# edits are overwritten. Rules can be viewed but not changed in Grafana.
+{% macro rule(uid, title, expr, op, threshold, for, summary, no_data='OK', extra={}) %}
+      - uid: {{ uid }}
+        title: {{ title | to_json }}
+        condition: C
+        for: {{ for }}
+        noDataState: {{ no_data }}
+        execErrState: Error
+        annotations:
+          summary: {{ summary | to_json }}
+{% for k, v in extra.items() %}
+          {{ k }}: {{ v | to_json }}
+{% endfor %}
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              expr: {{ expr | to_json }}
+              instant: true
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: {{ op }}, params: [{{ threshold }}]}
+{% endmacro %}
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: Server
+    folder: Server
+    interval: 1m
+    rules:
+{{ rule('disk-free', 'Disk almost full',
+        'min by (mountpoint) (100 * node_filesystem_avail_bytes{job="node"} / node_filesystem_size_bytes{job="node"})',
+        'lt', monitoring_alert_disk_free_percent, '10m',
+        '{{ $labels.mountpoint }} has only {{ with $values.A }}{{ humanize .Value }}{{ end }}% free.') }}
+{{ rule('memory-free', 'Memory almost full',
+        'min(100 * node_memory_MemAvailable_bytes{job="node"} / node_memory_MemTotal_bytes{job="node"})',
+        'lt', monitoring_alert_memory_free_percent, '10m',
+        'Only {{ with $values.A }}{{ humanize .Value }}{{ end }}% of the memory is available.') }}
+{# Alloy pushes "node" and "alloy": when Alloy is down they are absent, not 0 #}
+{{ rule('target-down', 'Service not answering',
+        'min by (job) (up) or absent(up{job="node"}) * 0 or absent(up{job="alloy"}) * 0',
+        'lt', 1, '5m',
+        "Prometheus can't read {{ $labels.job }}.") }}
+{{ rule('container-restarts', 'Container keeps restarting',
+        'max by (name) (changes(container_start_time_seconds{name!="", container_label_com_docker_compose_project!=""}[15m]))',
+        'gt', 2, '0s',
+        '{{ $labels.name }} started {{ with $values.A }}{{ humanize .Value }}{{ end }} times in 15 minutes.') }}
+{{ rule('certificate', 'Server certificate expires soon',
+        'min by (cn) ((traefik_tls_certs_not_after - time()) / 86400)',
+        'lt', monitoring_alert_cert_days, '0s',
+        'The certificate for {{ $labels.cn }} expires in {{ with $values.A }}{{ humanize .Value }}{{ end }} days. Run the playbook (site.yml or traefik.yml) to renew it.') }}
+{{ rule('disk-fills', 'Disk will be full within a day',
+        'min by (mountpoint) (predict_linear(node_filesystem_avail_bytes{job="node"}[6h], 86400))',
+        'lt', 0, '30m',
+        'At the rate of the last 6 hours, {{ $labels.mountpoint }} will be full within 24 hours.') }}
+{# cAdvisor drops a stopped container's series; only trusted while cAdvisor itself answers #}
+{% set expected = ['traefik-traefik-1', 'postgres-postgres-1', 'gitea-gitea-1', 'woodpecker-server-1',
+                   'woodpecker-agent-1', 'monitoring-loki-1']
+                  + (['ntfy-ntfy-1'] if ntfy_enabled else [])
+                  + (['homepage-homepage-1', 'homepage-docker-proxy-1'] if homepage_enabled else []) %}
+{# Seconds since cAdvisor last saw each one: grows as soon as a container
+   stops; after ~5 minutes its series is gone, then absent() stands in #}
+{{ rule('container-missing', 'Container not running',
+        '(' ~ (expected | map('regex_replace', '^(.*)$', '(time() - max by (name) (container_last_seen{name="\\1"}) or absent(container_last_seen{name="\\1"}) * 86400)') | join(' or ')) ~ ') and on() (up{job="cadvisor"} == 1)',
+        'gt', 90, '3m',
+        '{{ $labels.name }} is not running.') }}
+{{ rule('container-oom', 'Container ran out of memory',
+        'max by (name) (increase(container_oom_events_total{name!="", container_label_com_docker_compose_project!=""}[15m]))',
+        'gt', 0, '0s',
+        'A process in {{ $labels.name }} was killed for lack of memory.') }}
+{{ rule('http-errors', 'Many server errors (HTTP 5xx)',
+        'sum by (service) (increase(traefik_service_requests_total{code=~"5.."}[10m]))',
+        'gt', monitoring_alert_http_errors, '0s',
+        '{{ $labels.service }} answered {{ with $values.A }}{{ printf "%.0f" .Value }}{{ end }} requests with a server error in 10 minutes.') }}
+{{ rule('log-errors', 'Many errors in the logs',
+        'sum by (service_name) (increase(loki_process_custom_log_lines_total{level="error"}[15m]))',
+        'gt', monitoring_alert_log_errors, '0s',
+        '{{ $labels.service_name }} logged {{ with $values.A }}{{ printf "%.0f" .Value }}{{ end }} error lines in 15 minutes.',
+        extra={'logs': 'https://' ~ grafana_host ~ '/a/grafana-lokiexplore-app/explore?from=now-1h&to=now'}) }}
+{% if backup_enabled %}
+{{ rule('backup-failed', 'Backup failed',
+        'min(stack_backup_last_run_success)',
+        'lt', 1, '0s',
+        'The last backup run failed. See journalctl -u stack-backup.') }}
+{# The metric appears after the first backup: until then no data = OK #}
+{{ rule('backup-age', 'No recent backup',
+        'max((time() - stack_backup_last_success_timestamp_seconds) / 3600)',
+        'gt', monitoring_alert_backup_hours, '0s',
+        'The last successful backup was {{ with $values.A }}{{ humanize .Value }}{{ end }} hours ago. See journalctl -u stack-backup.') }}
+{% endif %}
+{% if ntfy_enabled %}
+
+contactPoints:
+  - orgId: 1
+    name: ntfy
+    receivers:
+      - uid: ntfy
+        type: webhook
+        settings:
+          # ntfy turns Grafana's message into a readable one (template=grafana)
+          url: "https://{{ ntfy_host }}/{{ monitoring_ntfy_topic }}?template=grafana"
+          httpMethod: POST
+          authorization_scheme: Bearer
+          authorization_credentials: "{{ ntfy_publish_token }}"
+
+policies:
+  - orgId: 1
+    receiver: ntfy
+    group_by: [grafana_folder, alertname]
+    group_wait: 30s
+    group_interval: 5m
+    repeat_interval: {{ monitoring_alert_repeat }}
+{% else %}
+
+# ntfy switched off: remove what an earlier run set up (alerts then only
+# show in Grafana)
+resetPolicies: [1]
+deleteContactPoints:
+  - orgId: 1
+    uid: ntfy
+{% endif %}

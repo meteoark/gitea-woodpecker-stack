@@ -1,0 +1,363 @@
+# Monitoring from stacks/monitoring (only with monitoring_enabled): Prometheus,
+# Loki, Alloy, cAdvisor and Grafana at https://<grafana_host>, login through
+# Gitea. Dashboards, data sources and alert rules are provisioned from files;
+# alerts go to ntfy (topic monitoring_ntfy_topic).
+#   ansible-playbook monitoring.yml
+- name: Monitoring
+  hosts: ci
+  become: true
+
+  vars:
+    grafana_url: "https://{{ grafana_host }}"
+    grafana_uid: 472              # the user Grafana runs as in its image
+    prometheus_uid: 65534         # nobody
+    grafana_conf: /etc/stack-grafana   # where ./grafana is mounted in the container
+    grafana_cli: >-
+      docker compose exec -T grafana grafana cli --homepath /usr/share/grafana
+      --config {{ grafana_conf }}/grafana.ini --pluginsDir /var/lib/grafana/plugins
+    logs_drilldown_id: grafana-lokiexplore-app
+    # grafana_admins as a JMESPath list of strings: ['a', 'b']
+    grafana_admins_list: "[{{ grafana_admins | map('regex_replace', '^(.*)$', \"'\\1'\") | join(', ') }}]"
+
+  tasks:
+    - name: Monitoring turned off
+      when: not monitoring_enabled
+      block:
+        - name: Stack directory present?
+          ansible.builtin.stat:
+            path: "{{ monitoring_dir }}/compose.yaml"
+          register: monitoring_compose
+
+        - name: Monitoring stopped (data volumes and files are kept)
+          when: monitoring_compose.stat.exists
+          community.docker.docker_compose_v2:
+            project_src: "{{ monitoring_dir }}"
+            state: absent
+
+        - name: Nothing more to do
+          ansible.builtin.meta: end_host
+
+    - name: Secrets from the vault
+      ansible.builtin.assert:
+        that:
+          - grafana_admin_password is defined
+          - grafana_admin_password | length >= 12
+        fail_msg: >-
+          Vault needs grafana_admin_password (12+ characters, e.g. openssl rand -hex 16).
+          See inventory/vault.example.yml.
+        quiet: true
+
+    - name: Stack directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ monitoring_dir }}"
+        - "{{ monitoring_dir }}/grafana/provisioning/datasources"
+        - "{{ monitoring_dir }}/grafana/provisioning/dashboards"
+        - "{{ monitoring_dir }}/grafana/provisioning/alerting"
+        - "{{ monitoring_dir }}/grafana/provisioning/plugins"     # stays empty
+        - "{{ metrics_textfile_dir }}"
+
+    - name: Stack files
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/stacks/monitoring/"
+        dest: "{{ monitoring_dir }}/"
+        mode: "0644"
+        directory_mode: "0755"
+      register: stack_files
+
+    # Prometheus runs as nobody: its copy of Gitea's metrics token is its own
+    - name: Gitea's metrics token for Prometheus
+      ansible.builtin.copy:
+        src: "{{ gitea_dir }}/metrics-token"
+        remote_src: true
+        dest: "{{ monitoring_dir }}/prometheus/gitea-token"
+        owner: "{{ prometheus_uid }}"
+        mode: "0400"
+      register: gitea_token_file
+
+    # Persistent journal (/var/log/journal) if the system keeps one, else the
+    # one in /run that is lost at reboot
+    - name: Persistent journal?
+      ansible.builtin.stat:
+        path: /var/log/journal
+      register: journal_dir
+
+    - name: .env
+      ansible.builtin.copy:
+        dest: "{{ monitoring_dir }}/.env"
+        mode: "0600"
+        content: |
+          PROMETHEUS_VERSION={{ prometheus_version }}
+          LOKI_VERSION={{ loki_version }}
+          ALLOY_VERSION={{ alloy_version }}
+          CADVISOR_VERSION={{ cadvisor_version }}
+          GRAFANA_VERSION={{ grafana_version }}
+          GRAFANA_HOST={{ grafana_host }}
+          PROMETHEUS_RETENTION={{ prometheus_retention }}
+          PROMETHEUS_RETENTION_SIZE={{ prometheus_retention_size }}
+          LOKI_RETENTION={{ loki_retention }}
+          JOURNAL_PATH=/host/root{{ '/var/log/journal' if journal_dir.stat.isdir | default(false) else '/run/log/journal' }}
+          TEXTFILE_DIR={{ metrics_textfile_dir }}
+          DOCKER_DATA_ROOT={{ docker_data_root }}
+          TLS_DIR={{ tls_dir }}
+          TZ={{ timezone }}
+
+    # --- Grafana
+    - name: OAuth app for Grafana
+      ansible.builtin.include_tasks: tasks/gitea-oauth-app.yml
+      vars:
+        oauth_app_name: Grafana
+        oauth_redirect_uris: ["{{ grafana_url }}/login/generic_oauth"]
+        oauth_file: "{{ monitoring_dir }}/grafana-oauth.json"
+
+    - name: Write grafana.ini
+      ansible.builtin.copy:
+        dest: "{{ monitoring_dir }}/grafana/grafana.ini"
+        owner: "{{ grafana_uid }}"
+        mode: "0400"
+        content: |
+          ; Written by monitoring.yml: edits are overwritten.
+          [server]
+          domain = {{ grafana_host }}
+          root_url = {{ grafana_url }}/
+
+          [security]
+          ; Only used when Grafana starts the first time; monitoring.yml
+          ; resets the password if it no longer matches the vault
+          admin_user = {{ grafana_admin_user }}
+          admin_password = """{{ grafana_admin_password }}"""
+          disable_initial_admin_change_warning = true
+          cookie_secure = true
+          ; Deprecated, browsers ignore it (Grafana warns at every start)
+          x_xss_protection = false
+
+          [users]
+          allow_sign_up = false
+          default_theme = dark
+
+          ; Login with a Gitea account. Admin rights for grafana_admins,
+          ; grafana_default_role for everyone else.
+          [auth.generic_oauth]
+          enabled = true
+          name = Gitea
+          allow_sign_up = true
+          client_id = {{ oauth_app.client_id }}
+          client_secret = {{ oauth_app.client_secret }}
+          scopes = openid profile email
+          auth_url = https://{{ gitea_host }}/login/oauth/authorize
+          token_url = https://{{ gitea_host }}/login/oauth/access_token
+          api_url = https://{{ gitea_host }}/login/oauth/userinfo
+          use_pkce = true
+          login_attribute_path = preferred_username
+          email_attribute_path = email
+          role_attribute_path = contains({{ grafana_admins_list }}, preferred_username) && 'GrafanaAdmin' || '{{ grafana_default_role }}'
+          role_attribute_strict = true
+          allow_assign_grafana_admin = true
+
+          [analytics]
+          reporting_enabled = false
+          check_for_updates = false
+          check_for_plugin_updates = false
+          feedback_links_enabled = false
+
+          [news]
+          news_feed_enabled = false
+
+          [plugins]
+          ; Grafana would download a list of apps at every start (unpinned,
+          ; mostly for data this server doesn't have). monitoring.yml installs
+          ; only the Logs Drilldown app, at a fixed version.
+          preinstall_disabled = true
+
+          [log]
+          mode = console
+          level = warn
+      register: grafana_ini
+      no_log: true
+
+    - name: Grafana data sources and dashboards
+      ansible.builtin.copy:
+        dest: "{{ monitoring_dir }}/grafana/provisioning/{{ item.name }}"
+        mode: "0644"
+        content: "{{ item.content }}"
+      loop_control:
+        label: "{{ item.name }}"
+      loop:
+        - name: datasources/stack.yaml
+          content: |
+            # Written by monitoring.yml: edits are overwritten.
+            apiVersion: 1
+            prune: true
+            datasources:
+              - name: Prometheus
+                uid: prometheus
+                type: prometheus
+                access: proxy
+                url: http://prometheus:9090
+                isDefault: true
+                editable: false
+                jsonData:
+                  timeInterval: 30s
+              - name: Loki
+                uid: loki
+                type: loki
+                access: proxy
+                url: http://loki:3100
+                editable: false
+        - name: dashboards/stack.yaml
+          content: |
+            # Written by monitoring.yml: edits are overwritten.
+            apiVersion: 1
+            providers:
+              - name: stack
+                folder: Server
+                type: file
+                disableDeletion: true
+                allowUiUpdates: false
+                options:
+                  path: {{ grafana_conf }}/dashboards
+      register: grafana_provisioning
+
+    # Holds the ntfy token: readable by Grafana only
+    - name: Grafana alert rules and where they go
+      ansible.builtin.template:
+        src: templates/monitoring/alerting.yaml.j2
+        dest: "{{ monitoring_dir }}/grafana/provisioning/alerting/stack.yaml"
+        owner: "{{ grafana_uid }}"
+        mode: "0400"
+      register: grafana_alerting
+      no_log: true
+
+    - name: Start monitoring
+      community.docker.docker_compose_v2:
+        project_src: "{{ monitoring_dir }}"
+        state: present
+        pull: missing
+      register: monitoring_up
+      until: monitoring_up is succeeded
+      retries: 5
+      delay: 10
+
+    # The containers read their config files only at start (a container
+    # created just now gets restarted once more; harmless)
+    - name: Restart services whose config changed  # noqa: no-handler (one task for several services)
+      when: item.changed
+      ansible.builtin.command: docker compose restart {{ item.services | join(' ') }}
+      args:
+        chdir: "{{ monitoring_dir }}"
+      changed_when: true
+      loop:
+        - {changed: "{{ stack_files is changed }}", services: [prometheus, loki, alloy, grafana]}
+        - {changed: "{{ gitea_token_file is changed }}", services: [prometheus]}
+        - {changed: "{{ grafana_ini is changed or grafana_provisioning is changed or grafana_alerting is changed }}", services: [grafana]}
+      loop_control:
+        label: "{{ item.services | join(' ') }}"
+
+    # --- Prove it works
+    - name: Grafana healthy through Traefik
+      ansible.builtin.uri:
+        url: "{{ grafana_url }}/api/health"
+      register: health
+      until: health.status == 200
+      retries: 40
+      delay: 3
+
+    # The vault password only counts at Grafana's first start: compare and reset
+    - name: Grafana admin password still valid?
+      ansible.builtin.uri:
+        url: "{{ grafana_url }}/api/user"
+        user: "{{ grafana_admin_user }}"
+        password: "{{ grafana_admin_password }}"
+        force_basic_auth: true
+        status_code: [200, 401]
+      register: admin_check
+      no_log: true
+
+    - name: Reset the Grafana admin password
+      when: admin_check.status == 401
+      ansible.builtin.command:
+        cmd: "{{ grafana_cli }} admin reset-admin-password --password-from-stdin"
+        chdir: "{{ monitoring_dir }}"
+        stdin: "{{ grafana_admin_password }}"
+      changed_when: true
+      no_log: true
+
+    - name: Grafana admin login works
+      ansible.builtin.uri:
+        url: "{{ grafana_url }}/api/user"
+        user: "{{ grafana_admin_user }}"
+        password: "{{ grafana_admin_password }}"
+        force_basic_auth: true
+      no_log: true
+
+    # Drilldown > Logs: browse and search logs without writing queries.
+    # A plugin from grafana.com (needs internet once), kept in grafana-data.
+    - name: Installed Logs Drilldown app
+      ansible.builtin.uri:
+        url: "{{ grafana_url }}/api/plugins/{{ logs_drilldown_id }}/settings"
+        user: "{{ grafana_admin_user }}"
+        password: "{{ grafana_admin_password }}"
+        force_basic_auth: true
+        status_code: [200, 404]
+      register: drilldown
+      no_log: true
+
+    - name: Install Logs Drilldown app {{ grafana_logs_drilldown_version }}
+      when: drilldown.json.info.version | default('') != grafana_logs_drilldown_version
+      block:
+        - name: Remove the other version
+          when: drilldown.status == 200
+          ansible.builtin.command:
+            cmd: "{{ grafana_cli }} plugins remove {{ logs_drilldown_id }}"
+            chdir: "{{ monitoring_dir }}"
+          changed_when: true
+
+        - name: Download and install
+          ansible.builtin.command:
+            cmd: "{{ grafana_cli }} plugins install {{ logs_drilldown_id }} {{ grafana_logs_drilldown_version }}"
+            chdir: "{{ monitoring_dir }}"
+          register: drilldown_install
+          until: drilldown_install is succeeded
+          retries: 3
+          delay: 10
+          changed_when: true
+
+        # Grafana loads plugins only at start
+        - name: Restart Grafana
+          ansible.builtin.command:
+            cmd: docker compose restart grafana
+            chdir: "{{ monitoring_dir }}"
+          changed_when: true
+
+        - name: Logs Drilldown app loaded
+          ansible.builtin.uri:
+            url: "{{ grafana_url }}/api/plugins/{{ logs_drilldown_id }}/settings"
+            user: "{{ grafana_admin_user }}"
+            password: "{{ grafana_admin_password }}"
+            force_basic_auth: true
+          register: drilldown_new
+          until: drilldown_new.json.info.version | default('') == grafana_logs_drilldown_version
+          retries: 40
+          delay: 3
+          no_log: true
+
+    - name: Grafana's /metrics is not public
+      ansible.builtin.uri:
+        url: "{{ grafana_url }}/metrics"
+        status_code: 404
+
+    # Every target answers (Alloy's pushed metrics may need a scrape interval)
+    - name: Prometheus reaches everything
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:9090/api/v1/query?query=up"
+      register: up
+      vars:
+        down: "{{ up.json.data.result | default([]) | selectattr('value.1', 'ne', '1') | map(attribute='metric.job') | list }}"
+        jobs: "{{ up.json.data.result | default([]) | map(attribute='metric.job') | list }}"
+        expected: [prometheus, traefik, gitea, woodpecker, cadvisor, loki, grafana, node, alloy]
+      until: up.status == 200 and down | length == 0 and expected | difference(jobs) | length == 0
+      retries: 30
+      delay: 5

@@ -9,6 +9,7 @@ woodpecker_host: "ci.{{ base_domain }}"
 traefik_host: "traefik.{{ base_domain }}"     # dashboard at https://<this>/traefik/
 ntfy_host: "ntfy.{{ base_domain }}"
 homepage_host: "home.{{ base_domain }}"
+grafana_host: "grafana.{{ base_domain }}"     # only used with monitoring_enabled
 timezone: Etc/UTC
 
 # ---- Docker -----------------------------------------------------------------
@@ -144,6 +145,43 @@ homepage_title: "{{ base_domain }}"
 homepage_extra_services: []
 # Link lists in Homepage's bookmarks.yaml format
 homepage_bookmarks: []
+
+# ---- Monitoring (optional, see monitoring.yml) ------------------------------
+# Off by default: needs about 0.5-1 GB more memory. Grafana at
+# https://<grafana_host> (login with a Gitea account) shows the server,
+# containers, services and logs, and sends alerts to ntfy.
+# Vault: grafana_admin_password (Grafana's own admin, for when Gitea is down)
+monitoring_enabled: false
+monitoring_dir: /srv/stacks/monitoring
+# Latest as of 2026-12-18
+prometheus_version: v3.17.0         # prom/prometheus
+loki_version: "3.7.11"              # grafana/loki
+alloy_version: v1.23.0              # grafana/alloy
+cadvisor_version: v0.61.1           # ghcr.io/google/cadvisor
+grafana_version: "13.4.0"           # grafana/grafana
+# Drilldown > Logs in Grafana (plugin grafana-lokiexplore-app, from grafana.com)
+grafana_logs_drilldown_version: "3.4.0"
+# How long metrics and logs are kept (Prometheus also stops at the size)
+prometheus_retention: 30d
+prometheus_retention_size: 5GB
+loki_retention: 14d
+grafana_admin_user: admin
+# Gitea users who become Grafana admins on login; every other Gitea user gets
+# grafana_default_role: Viewer (sees dashboards and logs), Editor, or None (no access)
+grafana_admins: ["{{ gitea_admin_user }}"]
+grafana_default_role: Viewer
+# Alerts (only with ntfy_enabled): ntfy topic, and how often a still-firing
+# alert is sent again
+monitoring_ntfy_topic: alerts
+monitoring_alert_repeat: 12h
+monitoring_alert_disk_free_percent: 10     # a file system has less free
+monitoring_alert_memory_free_percent: 10   # less memory available
+monitoring_alert_cert_days: 14             # server certificate expires sooner
+monitoring_alert_backup_hours: 26          # last good backup is older (backup_enabled)
+monitoring_alert_log_errors: 50            # error lines of one service (as in Drilldown > Logs) in 15 minutes
+monitoring_alert_http_errors: 10           # HTTP 5xx answers of one service in 10 minutes
+# *.prom files picked up as metrics (backup.yml writes the last good backup's time)
+metrics_textfile_dir: /var/lib/stack-metrics
 
 # ---- Backups (restic, see backup.yml and restore.yml) -----------------------
 # Off by default. Nightly: Gitea stops, Postgres is dumped, the data volumes

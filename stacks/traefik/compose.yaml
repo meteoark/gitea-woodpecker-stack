@@ -23,6 +23,14 @@ services:
       - --entrypoints.ping.address=127.0.0.1:8082
       - --ping.entrypoint=ping
       - --api.basepath=/traefik
+      # Prometheus metrics on their own entrypoint, read by Prometheus over
+      # the metrics network. No router, so not reachable through 80/443 or
+      # from outside; containers on proxy and ci-builds could read them
+      # too (request counts per router, no secrets).
+      - --entrypoints.metrics.address=:8081
+      - --metrics.prometheus=true
+      - --metrics.prometheus.entrypoint=metrics
+      - --metrics.prometheus.addrouterslabels=true
       # Logs go to stdout -> Docker json-file (rotated by daemon.json log-opts).
       # Read with: docker logs traefik-traefik-1
       - --accesslog=true
@@ -57,6 +65,7 @@ services:
           - ${WOODPECKER_HOST}
           - ${NTFY_HOST}
           - ${HOMEPAGE_HOST}
+          - ${GRAFANA_HOST}
       # Woodpecker build containers (clone step, builds, ntfy messages) find
       # the server's names here too, and reach nothing but Traefik on this network.
       ci-builds:
@@ -64,6 +73,7 @@ services:
           - ${GITEA_HOST}
           - ${WOODPECKER_HOST}
           - ${NTFY_HOST}
+      metrics: {}
     labels:
       traefik.enable: "true"
       traefik.http.routers.traefik.rule: Host(`${TRAEFIK_HOST}`) && PathPrefix(`/traefik`)
@@ -84,4 +94,6 @@ networks:
   proxy:
     external: true
   ci-builds:
+    external: true
+  metrics:
     external: true

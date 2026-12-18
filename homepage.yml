@@ -10,29 +10,163 @@
   vars:
     system_disk_dir: /var/lib/stack-homepage/system-disk
     # Services the playbooks set up, in Homepage's services.yaml format.
-    # "container" is <stack>-<service>-1: its dot shows running/healthy,
-    # a click on it CPU, memory and network.
+    # "container" is <stack>-<service>-1: its dot shows running/healthy, and
+    # its CPU, memory and network use are shown on the card (showStats).
+    # With monitoring, cards also show numbers from Prometheus (on the
+    # metrics network, see compose.monitoring.yaml).
+    prometheus_url: http://monitoring-prometheus-1:9090
+    whole_number: {type: number, options: {maximumFractionDigits: 0}}
+
+    # Server (with monitoring): averages over 5 minutes from Prometheus, a
+    # click opens Grafana's Server dashboard. The widgets at the very top
+    # show the moment.
+    pct: {type: number, suffix: "%", options: {maximumFractionDigits: 0}}
+    two_decimals: {type: number, options: {maximumFractionDigits: 2}}
+    rate: {type: byterate}
+    server_dashboard: "https://{{ grafana_host }}/d/stack-server"
+    server:
+      - CPU:
+          href: "{{ server_dashboard }}"
+          icon: mdi-cpu-64-bit
+          description: Last 5 minutes
+          widget:
+            type: prometheusmetric
+            url: "{{ prometheus_url }}"
+            refreshInterval: 30000
+            metrics:
+              - label: CPU
+                query: 100 * (1 - avg(rate(node_cpu_seconds_total{job="node",mode="idle"}[5m])))
+                format: "{{ pct }}"
+              - {label: Load 1 min, query: 'node_load1{job="node"}', format: "{{ two_decimals }}"}
+              - {label: 5 min, query: 'node_load5{job="node"}', format: "{{ two_decimals }}"}
+              - {label: 15 min, query: 'node_load15{job="node"}', format: "{{ two_decimals }}"}
+      - Memory and disk:
+          href: "{{ server_dashboard }}"
+          icon: mdi-memory
+          description: Now
+          widget:
+            type: prometheusmetric
+            url: "{{ prometheus_url }}"
+            refreshInterval: 30000
+            metrics:
+              - label: Memory
+                query: 100 * (1 - node_memory_MemAvailable_bytes{job="node"} / node_memory_MemTotal_bytes{job="node"})
+                format: "{{ pct }}"
+              - label: Swap
+                query: node_memory_SwapTotal_bytes{job="node"} - node_memory_SwapFree_bytes{job="node"}
+                format: {type: bytes}
+              - label: Fullest disk
+                query: max(100 * (1 - node_filesystem_avail_bytes{job="node"} / node_filesystem_size_bytes{job="node"}))
+                format: "{{ pct }}"
+      - Network and disk I/O:
+          href: "{{ server_dashboard }}"
+          icon: mdi-lan
+          description: Last 5 minutes
+          widget:
+            type: prometheusmetric
+            url: "{{ prometheus_url }}"
+            refreshInterval: 30000
+            metrics:
+              - {label: In, query: 'sum(rate(node_network_receive_bytes_total{job="node"}[5m]))', format: "{{ rate }}"}
+              - {label: Out, query: 'sum(rate(node_network_transmit_bytes_total{job="node"}[5m]))', format: "{{ rate }}"}
+              - {label: Disk read, query: 'sum(rate(node_disk_read_bytes_total{job="node"}[5m]))', format: "{{ rate }}"}
+              - {label: Disk write, query: 'sum(rate(node_disk_written_bytes_total{job="node"}[5m]))', format: "{{ rate }}"}
+
     # Apps: what people open
-    apps_gitea:
-      - Gitea:
-          href: "https://{{ gitea_host }}"
-          icon: gitea.png
-          description: Git repositories and container registry
+    gitea_card:
+      href: "https://{{ gitea_host }}"
+      icon: gitea.png
+      description: Git repositories and container registry
+      server: local
+      container: gitea-gitea-1
+    gitea_widget:
+      type: prometheusmetric
+      url: "{{ prometheus_url }}"
+      refreshInterval: 60000
+      metrics:
+        - {label: Repositories, query: sum(gitea_repositories), format: "{{ whole_number }}"}
+        - {label: Users, query: sum(gitea_users), format: "{{ whole_number }}"}
+        - {label: Open issues, query: sum(gitea_issues_open), format: "{{ whole_number }}"}
+    woodpecker_card:
+      href: "https://{{ woodpecker_host }}"
+      icon: woodpecker-ci.png
+      description: Pipelines
+      server: local
+      container: woodpecker-server-1
+    woodpecker_widget:
+      type: prometheusmetric
+      url: "{{ prometheus_url }}"
+      refreshInterval: 15000
+      metrics:
+        - {label: Steps running, query: sum(woodpecker_running_steps), format: "{{ whole_number }}"}
+        - label: Waiting
+          query: sum(woodpecker_pending_steps) + sum(woodpecker_waiting_steps)
+          format: "{{ whole_number }}"
+    ntfy_card:
+      href: "https://{{ ntfy_host }}"
+      icon: ntfy.png
+      description: Notifications
+      server: local
+      container: ntfy-ntfy-1
+    apps: >-
+      {{ [{'Gitea': gitea_card | combine({'widget': gitea_widget} if monitoring_enabled else {})},
+          {'Woodpecker CI': woodpecker_card | combine({'widget': woodpecker_widget} if monitoring_enabled else {})}]
+         + ([{'ntfy': ntfy_card}] if ntfy_enabled else []) }}
+
+    # Monitoring: Grafana's firing alerts, log lines Alloy counted as
+    # error/warning (the card opens Grafana's Drilldown > Logs), and the
+    # parts that collect them
+    monitoring:
+      - Grafana:
+          href: "https://{{ grafana_host }}/alerting/list"
+          icon: grafana.png
+          description: Dashboards and alerts
           server: local
-          container: gitea-gitea-1
-      - Woodpecker CI:
-          href: "https://{{ woodpecker_host }}"
-          icon: woodpecker-ci.png
-          description: Pipelines
+          container: monitoring-grafana-1
+          widget:
+            type: prometheusmetric
+            url: "{{ prometheus_url }}"
+            refreshInterval: 60000
+            metrics:
+              - label: Alerts firing
+                query: sum(grafana_alerting_alerts{state="alerting"}) or vector(0)
+                format: "{{ whole_number }}"
+      - Logs:
+          href: "https://{{ grafana_host }}/a/grafana-lokiexplore-app/explore?from=now-24h&to=now"
+          icon: loki.png
+          description: Errors and warnings, last 24 hours
+          widget:
+            type: prometheusmetric
+            url: "{{ prometheus_url }}"
+            refreshInterval: 60000
+            metrics:
+              - label: Errors
+                query: sum(increase(loki_process_custom_log_lines_total{level="error"}[24h])) or vector(0)
+                format: "{{ whole_number }}"
+              - label: Warnings
+                query: sum(increase(loki_process_custom_log_lines_total{level="warning"}[24h])) or vector(0)
+                format: "{{ whole_number }}"
+      - Prometheus:
+          icon: prometheus.png
+          description: Metrics
           server: local
-          container: woodpecker-server-1
-    apps_ntfy:
-      - ntfy:
-          href: "https://{{ ntfy_host }}"
-          icon: ntfy.png
-          description: Notifications
+          container: monitoring-prometheus-1
+      - Loki:
+          icon: loki.png
+          description: Logs
           server: local
-          container: ntfy-ntfy-1
+          container: monitoring-loki-1
+      - Alloy:
+          icon: alloy.png
+          description: Collects server metrics and logs
+          server: local
+          container: monitoring-alloy-1
+      - cAdvisor:
+          icon: cadvisor.png
+          description: Container metrics
+          server: local
+          container: monitoring-cadvisor-1
+
     # Infrastructure: what keeps the apps running
     infrastructure:
       - Traefik:
@@ -56,9 +190,12 @@
           description: Read-only Docker API for this page
           server: local
           container: homepage-docker-proxy-1
-    homepage_builtin_services:
-      - Apps: "{{ apps_gitea + (apps_ntfy if ntfy_enabled else []) }}"
-      - Infrastructure: "{{ infrastructure }}"
+
+    homepage_builtin_services: >-
+      {{ ([{'Server': server}] if monitoring_enabled else [])
+         + [{'Apps': apps}]
+         + ([{'Monitoring': monitoring}] if monitoring_enabled else [])
+         + [{'Infrastructure': infrastructure}] }}
 
   tasks:
     - name: Homepage turned off
@@ -137,11 +274,33 @@
             target: _blank
             # The server may have no internet access: no GitHub release lookups
             disableUpdateCheck: true
+            # CPU, memory and network of each card's container, always shown
+            showStats: true
+            useEqualHeights: true
+            # Start typing anywhere to find a service (no web search)
+            quicklaunch:
+              searchDescriptions: true
+              hideInternetSearch: true
+              hideVisitURL: true
             layout:
-              Apps:
+            {% if monitoring_enabled %}
+              Server:
+                icon: mdi-server
                 style: row
                 columns: 3
+            {% endif %}
+              Apps:
+                icon: mdi-apps
+                style: row
+                columns: 3
+            {% if monitoring_enabled %}
+              Monitoring:
+                icon: mdi-chart-line
+                style: row
+                columns: 3
+            {% endif %}
               Infrastructure:
+                icon: mdi-server-network
                 style: row
                 columns: 4
         - name: services.yaml
@@ -190,10 +349,12 @@
     - name: Start Homepage
       community.docker.docker_compose_v2:
         project_src: "{{ homepage_dir }}"
-        files: "{{ ['compose.yaml'] + (['compose.auth.yaml'] if homepage_auth else []) }}"
+        files: >-
+          {{ ['compose.yaml'] + (['compose.auth.yaml'] if homepage_auth else [])
+             + (['compose.monitoring.yaml'] if monitoring_enabled else []) }}
         state: present
         pull: missing
-        # Picks up a login switched on or off
+        # Picks up a login or monitoring switched on or off
         remove_orphans: true
       register: homepage_up
       until: homepage_up is succeeded

@@ -67,7 +67,7 @@
       ansible.builtin.lineinfile:
         path: /etc/hosts
         regexp: '^127\.0\.1\.2\s'
-        line: "127.0.1.2 {{ gitea_host }} {{ woodpecker_host }} {{ traefik_host }} {{ ntfy_host }} {{ homepage_host }}"
+        line: "127.0.1.2 {{ gitea_host }} {{ woodpecker_host }} {{ traefik_host }} {{ ntfy_host }} {{ homepage_host }} {{ grafana_host }}"
 
     # --- Server certificate: key stays on the server, the CA signs on the
     # control machine (the CA key never leaves it)
@@ -142,11 +142,21 @@
     # proxy: Traefik + the services it routes to.
     # ci-builds: Woodpecker's build containers, which see only Traefik there
     # (stacks/woodpecker/compose.yaml, WOODPECKER_BACKEND_DOCKER_NETWORK).
+    # metrics: internal (no way out); Prometheus reads Traefik's, Gitea's and
+    # Woodpecker's metrics there (stacks/monitoring). Exists even with
+    # monitoring off, so those stacks don't depend on the switch.
     - name: Docker networks
-      ansible.builtin.shell: docker network inspect {{ item }} >/dev/null 2>&1 || { docker network create {{ item }} && echo created; }
+      ansible.builtin.shell: >-
+        docker network inspect {{ item.name }} >/dev/null 2>&1
+        || { docker network create {{ '--internal' if item.internal else '' }} {{ item.name }} && echo created; }
       register: net
       changed_when: "'created' in net.stdout"
-      loop: [proxy, ci-builds]
+      loop:
+        - {name: proxy, internal: false}
+        - {name: ci-builds, internal: false}
+        - {name: metrics, internal: true}
+      loop_control:
+        label: "{{ item.name }}"
 
     - name: Stack directory
       ansible.builtin.file:
@@ -172,6 +182,7 @@
           WOODPECKER_HOST={{ woodpecker_host }}
           NTFY_HOST={{ ntfy_host }}
           HOMEPAGE_HOST={{ homepage_host }}
+          GRAFANA_HOST={{ grafana_host }}
           TLS_DIR={{ tls_dir }}
           TZ={{ timezone }}
           TRUSTED_IPS={{ traefik_trusted_ips | join(',') }}

@@ -8,8 +8,7 @@
   vars:
     gitea_url: "https://{{ gitea_host }}"
     gitea_exec: docker compose exec -T -u git gitea gitea
-    oauth_app_name: Woodpecker
-    oauth_file: "{{ gitea_dir }}/woodpecker-oauth.json"   # client id + secret, 0600
+    metrics_token_file: "{{ gitea_dir }}/metrics-token"   # Prometheus reads /metrics with it
 
   tasks:
     - name: Stack directory
@@ -34,6 +33,18 @@
       register: proxy_net
       changed_when: false
 
+    # /metrics is also reachable through Traefik, so it needs a token
+    - name: Metrics token (made once)
+      ansible.builtin.shell:
+        cmd: umask 077 && openssl rand -hex 32 >{{ metrics_token_file }}
+        creates: "{{ metrics_token_file }}"
+
+    - name: Read the metrics token
+      ansible.builtin.slurp:
+        src: "{{ metrics_token_file }}"
+      register: metrics_token
+      no_log: true
+
     - name: .env
       ansible.builtin.copy:
         dest: "{{ gitea_dir }}/.env"
@@ -46,6 +57,7 @@
           TZ={{ timezone }}
           PROXY_SUBNETS={{ proxy_net.stdout.split() | join(',') }}
           GITEA_DB_PASSWORD={{ gitea_db_password }}
+          METRICS_TOKEN={{ metrics_token.content | b64decode | trim }}
       no_log: true
 
     - name: Start Gitea
@@ -87,69 +99,10 @@
       changed_when: true
       no_log: true
 
-    # --- OAuth app for Woodpecker. Gitea shows the secret only once, at
-    # creation, so it's kept in oauth_file. If that file is lost, the app is
-    # recreated.
-    - name: Stored OAuth credentials
-      ansible.builtin.slurp:
-        src: "{{ oauth_file }}"
-      register: oauth_stored
-      failed_when: false
-      no_log: true
-
-    - name: OAuth apps of {{ gitea_admin_user }}
-      ansible.builtin.uri:
-        url: "{{ gitea_url }}/api/v1/user/applications/oauth2"
-        user: "{{ gitea_admin_user }}"
-        password: "{{ gitea_admin_password }}"
-        force_basic_auth: true
-      register: oauth_apps
-      no_log: true
-
-    - name: Compare app and stored credentials
+    # --- OAuth app for Woodpecker
+    - name: OAuth app for Woodpecker
+      ansible.builtin.include_tasks: tasks/gitea-oauth-app.yml
       vars:
-        stored: "{{ (oauth_stored.content | b64decode | from_json) if oauth_stored.content is defined else {} }}"
-        apps: "{{ oauth_apps.json | selectattr('name', 'eq', oauth_app_name) | list }}"
-      ansible.builtin.set_fact:
-        oauth_existing: "{{ apps }}"
-        oauth_ok: "{{ apps | length == 1 and apps[0].client_id == stored.client_id | default('') }}"
-      no_log: true
-
-    - name: Delete stale OAuth app
-      when: not oauth_ok
-      loop: "{{ oauth_existing }}"
-      ansible.builtin.uri:
-        url: "{{ gitea_url }}/api/v1/user/applications/oauth2/{{ item.id }}"
-        method: DELETE
-        user: "{{ gitea_admin_user }}"
-        password: "{{ gitea_admin_password }}"
-        force_basic_auth: true
-        status_code: 204
-      changed_when: true
-      no_log: true
-
-    - name: Create OAuth app
-      when: not oauth_ok
-      ansible.builtin.uri:
-        url: "{{ gitea_url }}/api/v1/user/applications/oauth2"
-        method: POST
-        user: "{{ gitea_admin_user }}"
-        password: "{{ gitea_admin_password }}"
-        force_basic_auth: true
-        body_format: json
-        body:
-          name: "{{ oauth_app_name }}"
-          redirect_uris: ["https://{{ woodpecker_host }}/authorize"]
-          confidential_client: true
-        status_code: 201
-      register: oauth_new
-      changed_when: true
-      no_log: true
-
-    - name: Store OAuth credentials
-      when: not oauth_ok
-      ansible.builtin.copy:
-        dest: "{{ oauth_file }}"
-        mode: "0600"
-        content: "{{ {'client_id': oauth_new.json.client_id, 'client_secret': oauth_new.json.client_secret} | to_json }}\n"
-      no_log: true
+        oauth_app_name: Woodpecker
+        oauth_redirect_uris: ["https://{{ woodpecker_host }}/authorize"]
+        oauth_file: "{{ gitea_dir }}/woodpecker-oauth.json"

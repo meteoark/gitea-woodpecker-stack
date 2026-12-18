@@ -28,6 +28,10 @@ services:
       # lax (Gitea's default, stated to silence its warning): public hosts
       # stay allowed, e.g. webhooks to a chat service; private ones only if listed.
       GITEA__security__EGRESS_MODE: lax
+      # Prometheus (stacks/monitoring) reads /metrics on the metrics network
+      # with this token; without it the page is refused
+      GITEA__metrics__ENABLED: "true"
+      GITEA__metrics__TOKEN: ${METRICS_TOKEN}
       # Trust the private CA in addition to the system CAs (Go reads SSL_CERT_DIR)
       SSL_CERT_DIR: /etc/ssl/certs:/etc/stack-tls
     volumes:
@@ -36,6 +40,7 @@ services:
     networks:
       - proxy
       - db
+      - metrics
     # Also fails when Gitea can't reach its database. Traefik sends no
     # traffic to it until healthy: checks every 2 s while starting.
     healthcheck:
@@ -59,4 +64,6 @@ networks:
   proxy:
     external: true
   db:
+    external: true
+  metrics:
     external: true

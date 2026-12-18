@@ -1,0 +1,37 @@
+# Prometheus: what it reads. The server's own metrics (job "node") and
+# Alloy's come in from Alloy (remote write), not from here.
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: [localhost:9090]
+
+  # Everything below is on the internal metrics network
+  - job_name: traefik
+    static_configs:
+      - targets: [traefik-traefik-1:8081]
+
+  - job_name: gitea
+    authorization:
+      credentials_file: /etc/prometheus/gitea-token
+    static_configs:
+      - targets: [gitea-gitea-1:3000]
+
+  - job_name: woodpecker
+    static_configs:
+      - targets: [woodpecker-server-1:9001]
+
+  - job_name: cadvisor
+    static_configs:
+      - targets: [cadvisor:8080]
+
+  - job_name: loki
+    static_configs:
+      - targets: [loki:3100]
+
+  - job_name: grafana
+    static_configs:
+      - targets: [grafana:3000]

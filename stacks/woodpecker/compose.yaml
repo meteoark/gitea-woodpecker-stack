@@ -11,6 +11,8 @@ services:
       WOODPECKER_GITEA_CLIENT: ${WOODPECKER_GITEA_CLIENT}
       WOODPECKER_GITEA_SECRET: ${WOODPECKER_GITEA_SECRET}
       WOODPECKER_AGENT_SECRET: ${WOODPECKER_AGENT_SECRET}
+      # Signs the agents' login tokens; fixed, so they stay valid across restarts
+      WOODPECKER_GRPC_SECRET: ${WOODPECKER_GRPC_SECRET}
       WOODPECKER_PLUGINS_PRIVILEGED: ${WOODPECKER_PLUGINS_PRIVILEGED}
       # Every step gets these: tools that bring their own CA list (curl
       # images, Node, Python requests) use the host's bundle instead, which
@@ -22,6 +24,9 @@ services:
       WOODPECKER_DATABASE_DATASOURCE: postgres://woodpecker:${WOODPECKER_DB_PASSWORD}@postgres:5432/woodpecker?sslmode=disable
       # Trust the private CA in addition to the system CAs (Go reads SSL_CERT_DIR)
       SSL_CERT_DIR: /etc/ssl/certs:/etc/stack-tls
+      # Metrics for Prometheus on their own port, which only the metrics
+      # network reaches (Traefik routes to 8000, whose /metrics stays closed)
+      WOODPECKER_METRICS_SERVER_ADDR: ":9001"
     volumes:
       - woodpecker-data:/var/lib/woodpecker
       - ${TLS_DIR}/ca.crt:/etc/stack-tls/ca.crt:ro
@@ -29,6 +34,7 @@ services:
       - default
       - proxy
       - db
+      - metrics
     labels:
       traefik.enable: "true"
       traefik.docker.network: proxy
@@ -68,4 +74,6 @@ networks:
   proxy:
     external: true
   db:
+    external: true
+  metrics:
     external: true

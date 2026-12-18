@@ -1,0 +1,10 @@
+# Added by homepage.yml when monitoring_enabled: Homepage reads alert and
+# log counts from Prometheus on the internal metrics network.
+services:
+  homepage:
+    networks:
+      - metrics
+
+networks:
+  metrics:
+    external: true

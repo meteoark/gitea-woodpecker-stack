@@ -3,7 +3,8 @@
 Ansible that turns a fresh Linux server into a self-hosted git + CI box:
 
 **Docker → Traefik → Postgres → Gitea → Woodpecker CI**, plus ntfy for
-notifications and a Homepage start page, with HTTPS from your own private CA.
+notifications, a Homepage start page and optional monitoring (Grafana), with
+HTTPS from your own private CA.
 
 > Status: work in progress. Not yet tested end to end.
 
@@ -20,6 +21,7 @@ notifications and a Homepage start page, with HTTPS from your own private CA.
 | `ci.<base_domain>` | Woodpecker CI, login through Gitea |
 | `home.<base_domain>` | Homepage: start page with links, container status, CPU/memory/disk |
 | `ntfy.<base_domain>` | ntfy: push notifications (browser, phone), login required |
+| `grafana.<base_domain>` | Grafana: monitoring and logs, login through Gitea (optional) |
 | `traefik.<base_domain>/traefik/` | Traefik dashboard (password protected) |
 
 All of them go through Traefik on ports 80/443 of the server. The playbook
@@ -54,11 +56,11 @@ certificates.
 ## DNS: up to you
 
 Clients must resolve `git.`, `ci.`, `home.`, `ntfy.` and `traefik.<base_domain>`
-to the server's IP. Any of these works:
+(and `grafana.` with monitoring) to the server's IP. Any of these works:
 
 - **Hosts file** on each client (fine for testing):
   ```
-  192.0.2.10  git.example.internal  ci.example.internal  home.example.internal  ntfy.example.internal  traefik.example.internal
+  192.0.2.10  git.example.internal  ci.example.internal  home.example.internal  ntfy.example.internal  traefik.example.internal  grafana.example.internal
   ```
   On Windows: `C:\Windows\System32\drivers\etc\hosts`, edited as administrator.
 - **Your router's local DNS** (for example UniFi, OpenWrt, Pi-hole).
@@ -77,7 +79,8 @@ git clone <this repo> && cd gitea-woodpecker-stack
 ```
 
 It asks where to install, for the domain, the server's IP and the admin name,
-then does everything below for you: generates all passwords into an encrypted
+and which optional parts you want (ntfy and Homepage, default yes; backups and
+monitoring, default no), then does everything below for you: generates all passwords into an encrypted
 vault, creates the CA, installs Ansible (into `.venv/` in this folder) if you
 don't have it, and runs the playbooks. At the end it prints the logins and what
 to set up on client machines.
@@ -298,11 +301,20 @@ curl -H "Authorization: Bearer tk_..." -d "Disk almost full" https://ntfy.exampl
 ## Start page: Homepage
 
 [Homepage](https://gethomepage.dev) at `https://home.<base_domain>` shows a
-link to every service ("Apps": Gitea, Woodpecker, ntfy; below them the
-"Infrastructure" that runs them) with its container status (running,
-healthy; click the dot for CPU/memory), plus the server's CPU, memory, uptime
-and disk use (the system disk, and Docker's data disk if that is a separate
-one).
+card for every service ("Apps": Gitea, Woodpecker, ntfy; "Monitoring" if it
+is on; "Infrastructure", what runs them) with its container status (running,
+healthy) and the container's CPU, memory and network use, plus the server's
+CPU, memory, uptime and disk use (the system disk, and Docker's data disk if
+that is a separate one). Start typing anywhere on the page to jump to a
+service.
+
+With monitoring on, a "Server" row at the top adds CPU and load averages,
+memory, swap, the fullest disk, and network and disk traffic (5-minute
+averages, from Prometheus; a click opens Grafana's Server dashboard), and
+the cards show numbers from Prometheus too: Gitea's
+repositories, users and open issues, Woodpecker's running and waiting
+steps, Grafana's firing alerts, and the errors and warnings in the logs of
+the last 24 hours (that card opens Grafana's Drilldown → Logs).
 
 Its config is generated from the inventory on every run; edits on the server
 are overwritten. Add your own services with `homepage_extra_services` and
@@ -316,6 +328,80 @@ Traefik dashboard's login. Homepage reads Docker through a read-only proxy
 
 Switch either off with `ntfy_enabled: false` or `homepage_enabled: false`
 (the container stops, the data is kept).
+
+## Monitoring (optional)
+
+Off by default, as it needs about 0.5 to 1 GB more memory. Switch on with
+`monitoring_enabled: true` under your host in `inventory/hosts.yml` (or answer
+yes in the installer) and a `grafana_admin_password` in the vault.
+
+| Part | Does |
+|---|---|
+| [Grafana](https://grafana.com/oss/grafana/) | `https://grafana.<base_domain>`: dashboards, log search, alerts |
+| [Prometheus](https://prometheus.io) | Stores metrics (30 days or 5 GB, `prometheus_retention*`) |
+| [Loki](https://grafana.com/oss/loki/) | Stores logs (14 days, `loki_retention`) |
+| [Alloy](https://grafana.com/oss/alloy/) | Collects the server's CPU, memory, disk and network figures, and the logs of all containers and of the system journal |
+| [cAdvisor](https://github.com/google/cadvisor) | CPU, memory and network per container |
+
+Prometheus also reads Traefik (requests, response times, certificate
+expiry), Gitea and Woodpecker over an internal Docker network. Only Grafana
+is reachable from outside.
+
+**Login:** "Sign in with Gitea". Gitea users listed in `grafana_admins`
+(default: the Gitea admin) become Grafana admins; every other Gitea user gets
+`grafana_default_role` (default `Viewer`: may look at dashboards and logs;
+`None` keeps them out). Grafana's own `admin` login (password in the vault)
+works too, for when Gitea is down.
+
+**Dashboards** (folder "Server"): Server, Containers, Services and Logs. They
+are provisioned from `stacks/monitoring/grafana/dashboards/` and can't be
+changed in Grafana; save a copy ("Save as") to change one, or edit the JSON
+in the repo.
+
+**Searching logs:** the Logs dashboard (filters for source, level and a
+search text), **Drilldown → Logs** (Grafana's
+[Logs Drilldown](https://grafana.com/docs/grafana/latest/explore/simplified-exploration/logs/)
+app: browse by service and level without writing queries; services are
+named `<stack>/<service>`, e.g. `woodpecker/server`, and the journal's by
+their systemd unit, e.g. `stack-backup.service`), or
+Explore for your own LogQL queries. The Logs Drilldown app is a plugin: the
+playbook downloads it from grafana.com once, at the version in
+`grafana_logs_drilldown_version`, so the server needs internet access for
+that (as for the images). Grafana's other downloadable apps are not installed.
+
+**Logs:** every container's output except pipeline steps (they can contain
+secrets in clear text; Woodpecker keeps those logs), plus the systemd journal
+(backups, Docker, kernel, SSH). Alloy marks lines as `error` or `warning`
+where it can tell from the line's format.
+
+**Alerts** go to the ntfy topic `alerts` (`monitoring_ntfy_topic`; subscribe
+to it in the ntfy app or web app, see [Notifications](#notifications-ntfy)):
+
+| Alert | When |
+|---|---|
+| Disk almost full | A file system has less than 10% free for 10 minutes |
+| Memory almost full | Less than 10% of the memory is available for 10 minutes |
+| Service not answering | Prometheus can't read a service for 5 minutes |
+| Disk will be full within a day | At the rate of the last 6 hours, for 30 minutes |
+| Container not running | One of the stack's containers stopped (alert after about 5 minutes) |
+| Container keeps restarting | A container started 3 times or more in 15 minutes |
+| Container ran out of memory | The kernel killed a process in a container for lack of memory |
+| Many server errors (HTTP 5xx) | A service answered more than 10 requests with an error in 10 minutes |
+| Many errors in the logs | One service logged more than 50 error lines in 15 minutes (the message links to Drilldown → Logs) |
+| Server certificate expires soon | Less than 14 days left (the playbook renews it when it runs) |
+| Backup failed | Only with backups: the last run failed |
+| No recent backup | Only with backups: the last good one is more than 26 hours old |
+
+The limits are `monitoring_alert_*` in `inventory/group_vars/all.yml`.
+A still-firing alert is sent again every 12 hours (`monitoring_alert_repeat`).
+Without ntfy (`ntfy_enabled: false`) alerts are only shown in Grafana.
+
+**Homepage** gets a Monitoring group: Grafana (alerts firing), Logs (errors
+and warnings of the last 24 hours, opens Drilldown → Logs) and the
+monitoring containers; Gitea's and Woodpecker's cards get their numbers.
+
+Metrics and logs are not part of the backups. `monitoring_enabled: false`
+stops the containers and keeps their data.
 
 ## Backups (optional)
 

@@ -40,6 +40,12 @@
             state: stopped
             enabled: false
 
+        - name: No backup metrics (monitoring would warn about old or failed backups)
+          ansible.builtin.file:
+            path: "{{ metrics_textfile_dir }}/{{ item }}"
+            state: absent
+          loop: [stack_backup.prom, stack_backup_result.prom]
+
         - name: Nothing more to do
           ansible.builtin.meta: end_host
 
@@ -281,7 +287,39 @@
           stack-restic check{{ (' --read-data-subset ' ~ backup_check_read_data) if backup_check_read_data else '' }}
 
           date -Is >"$dir/last-success"
+          # For monitoring (alert when too old). Renamed into place, so it is never read half-written.
+          install -d -m 0755 {{ metrics_textfile_dir }}
+          printf '%s\n' \
+            '# HELP stack_backup_last_success_timestamp_seconds When the last backup succeeded.' \
+            '# TYPE stack_backup_last_success_timestamp_seconds gauge' \
+            "stack_backup_last_success_timestamp_seconds $(date +%s)" \
+            >{{ metrics_textfile_dir }}/stack_backup.prom.tmp
+          mv {{ metrics_textfile_dir }}/stack_backup.prom.tmp {{ metrics_textfile_dir }}/stack_backup.prom
           echo "Backup done."
+
+    # systemd sets SERVICE_RESULT for ExecStopPost: "success" or why it failed
+    - name: Write stack-backup-result (backup result as a metric)
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/stack-backup-result
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          # Written by backup.yml; run by stack-backup.service after each run.
+          # Monitoring alerts when the last run failed.
+          set -eu
+          dir={{ metrics_textfile_dir }}
+          ok=0
+          [ "${SERVICE_RESULT:-}" = success ] && ok=1
+          install -d -m 0755 "$dir"
+          printf '%s\n' \
+            '# HELP stack_backup_last_run_success 1 if the last backup run worked, 0 if it failed.' \
+            '# TYPE stack_backup_last_run_success gauge' \
+            "stack_backup_last_run_success $ok" \
+            '# HELP stack_backup_last_run_timestamp_seconds When the last backup run ended.' \
+            '# TYPE stack_backup_last_run_timestamp_seconds gauge' \
+            "stack_backup_last_run_timestamp_seconds $(date +%s)" \
+            >"$dir/stack_backup_result.prom.tmp"
+          mv "$dir/stack_backup_result.prom.tmp" "$dir/stack_backup_result.prom"
 
     - name: Backup service
       ansible.builtin.copy:
@@ -296,6 +334,8 @@
           [Service]
           Type=oneshot
           ExecStart=/usr/local/sbin/stack-backup
+          # Also after a failure: records the result for monitoring
+          ExecStopPost=/usr/local/sbin/stack-backup-result
       notify: Reload systemd
 
     - name: Backup timer
