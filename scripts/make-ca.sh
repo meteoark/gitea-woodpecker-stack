@@ -36,15 +36,25 @@ if [ -e "$out" ]; then
   exit 1
 fi
 
-# Vault password: asked once, checked against vault.yml, so ca.yml can't end
-# up with a different password than the other vault files.
-read -rsp "Vault password: " pw; echo
+# Vault password: asked once (or read from ANSIBLE_VAULT_PASSWORD_FILE, as
+# install.sh passes it), checked against vault.yml, so ca.yml can't end up
+# with a different password than the other vault files.
+pw_given=false
+if [ -n "${ANSIBLE_VAULT_PASSWORD_FILE:-}" ]; then
+  pw=$(cat "$ANSIBLE_VAULT_PASSWORD_FILE")
+  pw_given=true
+  # Below the password is passed explicitly; a second source would make
+  # ansible-vault refuse to encrypt ("vault-ids default,default")
+  unset ANSIBLE_VAULT_PASSWORD_FILE
+else
+  read -rsp "Vault password: " pw; echo
+fi
 export ANSIBLE_ASK_VAULT_PASS=false   # ansible.cfg would prompt again otherwise
 vault="$dir/vault.yml"
 if [ -f "$vault" ]; then
   ansible-vault view --vault-password-file <(printf '%s' "$pw") "$vault" >/dev/null 2>&1 \
     || { echo "Wrong vault password (doesn't open ${vault#"$repo"/})" >&2; exit 1; }
-else
+elif [ "$pw_given" = false ]; then
   read -rsp "Confirm vault password: " pw2; echo
   [ "$pw" = "$pw2" ] || { echo "Passwords do not match" >&2; exit 1; }
 fi

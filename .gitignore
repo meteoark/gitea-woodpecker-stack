@@ -18,3 +18,4 @@ inventory/group_vars/ci/
 
 # Private working notes (name private repos and local paths)
 NOTES.md
+.venv/

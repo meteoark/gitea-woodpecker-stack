@@ -8,6 +8,7 @@ while IFS= read -r f; do
   case "$f" in
     inventory/*_vars/*/vault.yml|inventory/*_vars/*/ca.yml)
       # Check the STAGED content, not the working copy
+      # shellcheck disable=SC2016  # literal text, not a variable
       if [ "$(git show ":$f" | head -c 14)" != '$ANSIBLE_VAULT' ]; then
         echo "BLOCKED: $f is not ansible-vault encrypted.  Run: ansible-vault encrypt $f" >&2
         fail=1
@@ -17,7 +18,9 @@ while IFS= read -r f; do
       fail=1 ;;
     *)
       # Any other file: refuse raw private keys pasted into it
-      if git show ":$f" | grep -qE -- '-----BEGIN ([A-Z]+ )?PRIVATE KEY-----'; then
+      # Not "git show | grep -q": with pipefail, grep stopping early can make
+      # the pipeline fail on large files and hide the match
+      if grep -qE -- '-----BEGIN ([A-Z]+ )?PRIVATE KEY-----' < <(git show ":$f"); then
         echo "BLOCKED: $f contains a private key." >&2
         fail=1
       fi ;;

@@ -60,6 +60,30 @@ don't need to set anything up for them.
 
 ## Setup
 
+### Quick: the installer
+
+```bash
+git clone <this repo> && cd gitea-woodpecker-stack
+./install.sh
+```
+
+It asks where to install, for the domain, the server's IP and the admin name,
+then does everything below for you: generates all passwords into an encrypted
+vault, creates the CA, installs Ansible (into `.venv/` in this folder) if you
+don't have it, and runs the playbooks. At the end it prints the logins and what
+to set up on client machines.
+
+- `./install.sh --remote`: from your computer (Linux, macOS, or Windows with
+  WSL) to the server over SSH. It helps set up SSH key login if needed.
+- `./install.sh --local`: on the server itself (Ubuntu or Debian). The vault
+  and the CA key then live on that server: back up `inventory/` somewhere else.
+
+Running `./install.sh` again re-applies the playbooks with the saved settings
+(for example after a `git pull`). Keep `inventory/` (settings, vault, CA): you
+need it, and the vault password, for every later run.
+
+### By hand
+
 On your machine (Linux, macOS or WSL) with Ansible installed:
 
 ```bash
