@@ -1,0 +1,13 @@
+# Secrets. Copy to inventory/host_vars/<host>/vault.yml, fill in, then:
+#   ansible-vault encrypt inventory/host_vars/<host>/vault.yml
+# The CA (inventory/host_vars/<host>/ca.yml) is made by scripts/make-ca.sh,
+# not by hand.
+
+# Gitea admin password (used to create the admin user and the OAuth app)
+gitea_admin_password: CHANGE-ME
+
+# Shared secret between Woodpecker server and agent:  openssl rand -hex 32
+woodpecker_agent_secret: CHANGE-ME
+
+# Traefik dashboard login, htpasswd format:  htpasswd -nbB admin 'password'
+traefik_dashboard_users: 'admin:$2y$05$CHANGE-ME'

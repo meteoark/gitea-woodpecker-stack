@@ -1,0 +1,20 @@
+# Inventory for the Vagrant test VMs. Use it instead of inventory/hosts.yml:
+#   cp test/vagrant/hosts.vagrant.yml inventory/hosts.yml
+# Test one VM at a time: they share base_domain and the CA, so the names
+# (and your hosts file) point to one VM. Put the vault and CA in
+# inventory/group_vars/ci/ (vault.yml, ca.yml) so every VM uses them.
+all:
+  children:
+    ci:
+      # Ansible runs in WSL, which reaches the VMs only through Vagrant's
+      # localhost SSH ports; server_ip is the address browsers use (Windows).
+      hosts:
+        ubuntu24: {ansible_host: 127.0.0.1, ansible_port: 2224, server_ip: 192.168.56.24}
+        ubuntu26: {ansible_host: 127.0.0.1, ansible_port: 2226, server_ip: 192.168.56.26}
+        debian12: {ansible_host: 127.0.0.1, ansible_port: 2212, server_ip: 192.168.56.12}
+        debian13: {ansible_host: 127.0.0.1, ansible_port: 2213, server_ip: 192.168.56.13}
+      vars:
+        ansible_user: vagrant
+        base_domain: test.internal
+        gitea_admin_user: gitadmin
+        gitea_admin_email: gitadmin@test.internal

@@ -1,0 +1,7 @@
+profile: production
+exclude_paths:
+  - .github/
+  - stacks/
+  - inventory/vault.example.yml
+skip_list:
+  - var-naming[no-role-prefix]

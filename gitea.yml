@@ -1,0 +1,142 @@
+# Gitea from stacks/gitea, plus its admin user and the OAuth app Woodpecker
+# logs in with.
+#   ansible-playbook gitea.yml
+- name: Gitea
+  hosts: ci
+  become: true
+
+  vars:
+    gitea_url: "https://{{ gitea_host }}"
+    gitea_exec: docker compose exec -T -u git gitea gitea
+    oauth_app_name: Woodpecker
+    oauth_file: "{{ gitea_dir }}/woodpecker-oauth.json"   # client id + secret, 0600
+
+  tasks:
+    - name: Stack directory
+      ansible.builtin.file:
+        path: "{{ gitea_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Stack files
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/stacks/gitea/"
+        dest: "{{ gitea_dir }}/"
+        mode: "0644"
+
+    - name: .env
+      ansible.builtin.copy:
+        dest: "{{ gitea_dir }}/.env"
+        mode: "0600"
+        content: |
+          GITEA_VERSION={{ gitea_version }}
+          GITEA_HOST={{ gitea_host }}
+          WOODPECKER_HOST={{ woodpecker_host }}
+          TLS_DIR={{ tls_dir }}
+          TZ={{ timezone }}
+
+    - name: Start Gitea
+      community.docker.docker_compose_v2:
+        project_src: "{{ gitea_dir }}"
+        state: present
+        pull: missing
+      # Retry: one failed DNS lookup or registry hiccup during the image pull
+      # shouldn't stop the run (seen once on a test VM). Re-running "up" is safe.
+      register: gitea_up
+      until: gitea_up is succeeded
+      retries: 5
+      delay: 10
+
+    - name: Gitea healthy through Traefik
+      ansible.builtin.uri:
+        url: "{{ gitea_url }}/api/healthz"
+      register: health
+      until: health.status == 200
+      retries: 30
+      delay: 3
+
+    # --- Admin user
+    - name: List users
+      ansible.builtin.command: "{{ gitea_exec }} admin user list"
+      args:
+        chdir: "{{ gitea_dir }}"
+      register: users
+      changed_when: false
+
+    - name: Create admin user {{ gitea_admin_user }}
+      when: gitea_admin_user not in (users.stdout_lines[1:] | map('split') | map(attribute=1) | list)
+      ansible.builtin.command: >-
+        {{ gitea_exec }} admin user create --admin
+        --username {{ gitea_admin_user | quote }} --email {{ gitea_admin_email | quote }}
+        --password {{ gitea_admin_password | quote }} --must-change-password=false
+      args:
+        chdir: "{{ gitea_dir }}"
+      changed_when: true
+      no_log: true
+
+    # --- OAuth app for Woodpecker. Gitea shows the secret only once, at
+    # creation, so it's kept in oauth_file. If that file is lost, the app is
+    # recreated.
+    - name: Stored OAuth credentials
+      ansible.builtin.slurp:
+        src: "{{ oauth_file }}"
+      register: oauth_stored
+      failed_when: false
+      no_log: true
+
+    - name: OAuth apps of {{ gitea_admin_user }}
+      ansible.builtin.uri:
+        url: "{{ gitea_url }}/api/v1/user/applications/oauth2"
+        user: "{{ gitea_admin_user }}"
+        password: "{{ gitea_admin_password }}"
+        force_basic_auth: true
+      register: oauth_apps
+      no_log: true
+
+    - name: Compare app and stored credentials
+      vars:
+        stored: "{{ (oauth_stored.content | b64decode | from_json) if oauth_stored.content is defined else {} }}"
+        apps: "{{ oauth_apps.json | selectattr('name', 'eq', oauth_app_name) | list }}"
+      ansible.builtin.set_fact:
+        oauth_existing: "{{ apps }}"
+        oauth_ok: "{{ apps | length == 1 and apps[0].client_id == stored.client_id | default('') }}"
+      no_log: true
+
+    - name: Delete stale OAuth app
+      when: not oauth_ok
+      loop: "{{ oauth_existing }}"
+      ansible.builtin.uri:
+        url: "{{ gitea_url }}/api/v1/user/applications/oauth2/{{ item.id }}"
+        method: DELETE
+        user: "{{ gitea_admin_user }}"
+        password: "{{ gitea_admin_password }}"
+        force_basic_auth: true
+        status_code: 204
+      changed_when: true
+      no_log: true
+
+    - name: Create OAuth app
+      when: not oauth_ok
+      ansible.builtin.uri:
+        url: "{{ gitea_url }}/api/v1/user/applications/oauth2"
+        method: POST
+        user: "{{ gitea_admin_user }}"
+        password: "{{ gitea_admin_password }}"
+        force_basic_auth: true
+        body_format: json
+        body:
+          name: "{{ oauth_app_name }}"
+          redirect_uris: ["https://{{ woodpecker_host }}/authorize"]
+          confidential_client: true
+        status_code: 201
+      register: oauth_new
+      changed_when: true
+      no_log: true
+
+    - name: Store OAuth credentials
+      when: not oauth_ok
+      ansible.builtin.copy:
+        dest: "{{ oauth_file }}"
+        mode: "0600"
+        content: "{{ {'client_id': oauth_new.json.client_id, 'client_secret': oauth_new.json.client_secret} | to_json }}\n"
+      no_log: true

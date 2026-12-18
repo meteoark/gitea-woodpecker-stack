@@ -1,0 +1,21 @@
+name: lint
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ansible-core ansible-lint yamllint
+      - run: ansible-galaxy collection install -r requirements.yml
+      - run: yamllint .
+      # ansible-lint needs an inventory; the example one is enough
+      - run: cp inventory/hosts.example.yml inventory/hosts.yml
+      - run: ansible-lint
+      - run: ansible-playbook --syntax-check site.yml
+      - run: bash -n scripts/*.sh .githooks/pre-commit

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Refuses commits that would put secrets into git unencrypted.
+# Enable once per clone:  git config core.hooksPath .githooks
+set -euo pipefail
+
+fail=0
+while IFS= read -r f; do
+  case "$f" in
+    inventory/*_vars/*/vault.yml|inventory/*_vars/*/ca.yml)
+      # Check the STAGED content, not the working copy
+      if [ "$(git show ":$f" | head -c 14)" != '$ANSIBLE_VAULT' ]; then
+        echo "BLOCKED: $f is not ansible-vault encrypted.  Run: ansible-vault encrypt $f" >&2
+        fail=1
+      fi ;;
+    *.pem|*.key|*.crt|*.csr|*.pfx|*.p12)
+      echo "BLOCKED: $f looks like certificate/key material; it belongs in the vault." >&2
+      fail=1 ;;
+    *)
+      # Any other file: refuse raw private keys pasted into it
+      if git show ":$f" | grep -qE -- '-----BEGIN ([A-Z]+ )?PRIVATE KEY-----'; then
+        echo "BLOCKED: $f contains a private key." >&2
+        fail=1
+      fi ;;
+  esac
+done < <(git diff --cached --name-only --diff-filter=ACMR)
+
+if [ "$fail" -ne 0 ]; then
+  echo "Commit refused. (Fix the files above and git add them again.)" >&2
+  exit 1
+fi

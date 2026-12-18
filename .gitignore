@@ -1,0 +1,20 @@
+# Your own inventory and vault files stay out of this public repo.
+# (In a private fork you may commit the vault files: they are encrypted.)
+inventory/hosts.yml
+inventory/host_vars/
+.vault_pass
+*.retry
+*.new
+# Certificate material: never in git unencrypted (the vault holds it)
+*.pem
+*.key
+*.crt
+*.csr
+*.pfx
+*.p12
+.vagrant/
+test/vagrant/authorized_key.pub
+inventory/group_vars/ci/
+
+# Private working notes (name private repos and local paths)
+NOTES.md

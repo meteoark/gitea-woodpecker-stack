@@ -1,0 +1,57 @@
+services:
+  server:
+    image: woodpeckerci/woodpecker-server:${WOODPECKER_VERSION}
+    restart: unless-stopped
+    environment:
+      WOODPECKER_HOST: https://${WOODPECKER_HOST}
+      WOODPECKER_OPEN: "false"
+      WOODPECKER_ADMIN: ${WOODPECKER_ADMIN}
+      WOODPECKER_GITEA: "true"
+      WOODPECKER_GITEA_URL: https://${GITEA_HOST}
+      WOODPECKER_GITEA_CLIENT: ${WOODPECKER_GITEA_CLIENT}
+      WOODPECKER_GITEA_SECRET: ${WOODPECKER_GITEA_SECRET}
+      WOODPECKER_AGENT_SECRET: ${WOODPECKER_AGENT_SECRET}
+      WOODPECKER_PLUGINS_PRIVILEGED: ${WOODPECKER_PLUGINS_PRIVILEGED}
+      # Trust the private CA in addition to the system CAs (Go reads SSL_CERT_DIR)
+      SSL_CERT_DIR: /etc/ssl/certs:/etc/stack-tls
+    volumes:
+      - woodpecker-data:/var/lib/woodpecker
+      - ${TLS_DIR}/ca.crt:/etc/stack-tls/ca.crt:ro
+    networks:
+      - default
+      - proxy
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: proxy
+      traefik.http.routers.woodpecker.rule: Host(`${WOODPECKER_HOST}`)
+      traefik.http.routers.woodpecker.entrypoints: websecure
+      traefik.http.services.woodpecker.loadbalancer.server.port: "8000"
+
+  agent:
+    image: woodpeckerci/woodpecker-agent:${WOODPECKER_VERSION}
+    command: agent
+    restart: unless-stopped
+    depends_on:
+      - server
+    environment:
+      WOODPECKER_SERVER: server:9000
+      WOODPECKER_AGENT_SECRET: ${WOODPECKER_AGENT_SECRET}
+      WOODPECKER_MAX_WORKFLOWS: ${WOODPECKER_MAX_WORKFLOWS}
+      # Build containers join ci-builds, where Traefik answers to GITEA_HOST
+      # and WOODPECKER_HOST (stacks/traefik/compose.yaml)...
+      WOODPECKER_BACKEND_DOCKER_NETWORK: ci-builds
+      # ...and get the host's CA bundle, which includes the private CA
+      # (traefik.yml runs update-ca-certificates). The path is the standard
+      # one on Alpine, Debian and Ubuntu images; it hides the image's own copy.
+      WOODPECKER_BACKEND_DOCKER_VOLUMES: /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro
+    volumes:
+      - woodpecker-agent:/etc/woodpecker
+      - /var/run/docker.sock:/var/run/docker.sock
+
+volumes:
+  woodpecker-data:
+  woodpecker-agent:
+
+networks:
+  proxy:
+    external: true

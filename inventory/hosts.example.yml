@@ -1,0 +1,18 @@
+# Copy to inventory/hosts.yml (git-ignored) and edit.
+all:
+  children:
+    ci:
+      hosts:
+        ci1:                          # also the folder name in inventory/host_vars/
+          ansible_host: 192.0.2.10    # server IP or name, as reachable over SSH
+          ansible_user: admin         # SSH user with sudo
+      vars:
+        # All names are <service>.<base_domain>. Use a name you own, or
+        # <name>.internal (reserved for private networks). Needs at least
+        # two labels: "example.internal" works, "example" does not.
+        base_domain: example.internal
+        # The server's LAN IP: what git.<base_domain> etc. resolve to.
+        # Your DNS (hosts file, router, ...) must point the names here.
+        server_ip: 192.0.2.10
+        gitea_admin_user: gitadmin    # "admin" is reserved in Gitea
+        gitea_admin_email: gitadmin@example.internal

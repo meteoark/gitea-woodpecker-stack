@@ -1,0 +1,6 @@
+# Full server: Docker -> Traefik (private CA cert) -> Gitea -> Woodpecker.
+#   ansible-playbook site.yml
+- import_playbook: docker.yml
+- import_playbook: traefik.yml
+- import_playbook: gitea.yml
+- import_playbook: woodpecker.yml

@@ -1,0 +1,223 @@
+# Traefik reverse proxy from stacks/traefik, with a server certificate signed
+# by the private CA (inventory/host_vars/<host>/ca.yml, made by scripts/make-ca.sh).
+#   ansible-playbook traefik.yml
+- name: Traefik
+  hosts: ci
+  become: true
+
+  vars:
+    tls_names:
+      - "{{ base_domain }}"
+      - "*.{{ base_domain }}"
+
+  tasks:
+    # --- Private CA
+    - name: CA variables must be set
+      ansible.builtin.assert:
+        that:
+          - ca_cert_pem is defined
+          - ca_key_pem is defined
+        fail_msg: "No CA. Run scripts/make-ca.sh {{ inventory_hostname }} {{ base_domain }} (see README)."
+
+    - name: Prerequisites for certificates
+      ansible.builtin.apt:
+        name: [python3-cryptography, openssl]
+        cache_valid_time: 3600
+
+    - name: TLS directory
+      ansible.builtin.file:
+        path: "{{ tls_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: CA certificate (for containers)
+      ansible.builtin.copy:
+        content: "{{ ca_cert_pem }}"
+        dest: "{{ tls_dir }}/ca.crt"
+        mode: "0644"
+
+    # The host itself trusts the CA: curl, Ansible's checks, and the Docker
+    # daemon's registry pushes/pulls to Gitea
+    - name: CA in the system trust store
+      ansible.builtin.copy:
+        content: "{{ ca_cert_pem }}"
+        dest: /usr/local/share/ca-certificates/stack-ca.crt
+        mode: "0644"
+      register: system_ca
+
+    - name: Update system trust store
+      when: system_ca is changed
+      ansible.builtin.command: update-ca-certificates
+      changed_when: true
+
+    - name: Docker registry trust directory
+      ansible.builtin.file:
+        path: "/etc/docker/certs.d/{{ gitea_host }}"
+        state: directory
+        mode: "0755"
+
+    - name: CA for the Docker registry at {{ gitea_host }}
+      ansible.builtin.copy:
+        content: "{{ ca_cert_pem }}"
+        dest: "/etc/docker/certs.d/{{ gitea_host }}/ca.crt"
+        mode: "0644"
+
+    # The server resolves its own names locally, whatever DNS the clients use
+    - name: Own names in /etc/hosts
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '^127\.0\.1\.2\s'
+        line: "127.0.1.2 {{ gitea_host }} {{ woodpecker_host }} {{ traefik_host }}"
+
+    # --- Server certificate: key stays on the server, the CA signs on the
+    # control machine (the CA key never leaves it)
+    - name: Server private key
+      community.crypto.openssl_privatekey:
+        path: "{{ tls_dir }}/server.key"
+        type: ECC
+        curve: secp256r1
+        mode: "0600"
+      notify: Restart Traefik
+
+    - name: Existing server certificate
+      ansible.builtin.stat:
+        path: "{{ tls_dir }}/server.crt"
+      register: cert_file
+
+    - name: Check existing server certificate
+      when: cert_file.stat.exists
+      community.crypto.x509_certificate_info:
+        path: "{{ tls_dir }}/server.crt"
+        valid_at:
+          renew: "+{{ tls_renew_days }}d"
+      register: cert_info
+
+    - name: Does the certificate need (re)issuing?
+      ansible.builtin.set_fact:
+        cert_needed: >-
+          {{ not cert_file.stat.exists
+             or not cert_info.valid_at.renew
+             or (cert_info.subject_alt_name | sort) != (tls_names | map('regex_replace', '^', 'DNS:') | sort)
+             or cert_info.issuer.commonName != base_domain ~ ' private CA' }}
+
+    - name: Certificate signing request
+      when: cert_needed
+      community.crypto.openssl_csr_pipe:
+        privatekey_path: "{{ tls_dir }}/server.key"
+        common_name: "{{ base_domain }}"
+        subject_alt_name: "{{ tls_names | map('regex_replace', '^', 'DNS:') }}"
+        extended_key_usage: [serverAuth]
+      register: csr
+
+    - name: Sign the certificate with the CA
+      when: cert_needed
+      delegate_to: localhost
+      become: false
+      community.crypto.x509_certificate_pipe:
+        provider: ownca
+        csr_content: "{{ csr.csr }}"
+        ownca_content: "{{ ca_cert_pem }}"
+        ownca_privatekey_content: "{{ ca_key_pem }}"
+        ownca_not_after: "+{{ tls_cert_days }}d"
+      register: signed
+      no_log: true
+
+    - name: Server certificate
+      when: cert_needed
+      ansible.builtin.copy:
+        content: "{{ signed.certificate }}"
+        dest: "{{ tls_dir }}/server.crt"
+        mode: "0644"
+      notify: Restart Traefik
+
+    - name: Client CA certificate on the control machine ({{ base_domain }}-ca.crt)
+      delegate_to: localhost
+      become: false
+      ansible.builtin.copy:
+        content: "{{ ca_cert_pem }}"
+        dest: "{{ playbook_dir }}/{{ base_domain }}-ca.crt"
+        mode: "0644"
+
+    # --- Network + stack
+    # proxy: Traefik + the services it routes to.
+    # ci-builds: Woodpecker's build containers, which see only Traefik there
+    # (stacks/woodpecker/compose.yaml, WOODPECKER_BACKEND_DOCKER_NETWORK).
+    - name: Docker networks
+      ansible.builtin.shell: docker network inspect {{ item }} >/dev/null 2>&1 || { docker network create {{ item }} && echo created; }
+      register: net
+      changed_when: "'created' in net.stdout"
+      loop: [proxy, ci-builds]
+
+    - name: Stack directory
+      ansible.builtin.file:
+        path: "{{ traefik_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Stack files
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/stacks/traefik/"
+        dest: "{{ traefik_dir }}/"
+        mode: "0644"
+        directory_mode: "0755"
+
+    - name: .env
+      ansible.builtin.copy:
+        dest: "{{ traefik_dir }}/.env"
+        mode: "0600"
+        content: |
+          TRAEFIK_VERSION={{ traefik_version }}
+          TRAEFIK_HOST={{ traefik_host }}
+          GITEA_HOST={{ gitea_host }}
+          WOODPECKER_HOST={{ woodpecker_host }}
+          TLS_DIR={{ tls_dir }}
+          TZ={{ timezone }}
+          TRUSTED_IPS={{ traefik_trusted_ips | join(',') }}
+          TRAEFIK_DASHBOARD_USERS='{{ traefik_dashboard_users }}'
+      no_log: true
+
+    - name: Start Traefik
+      community.docker.docker_compose_v2:
+        project_src: "{{ traefik_dir }}"
+        state: present
+        pull: missing
+      # Retry: one failed DNS lookup or registry hiccup during the image pull
+      # shouldn't stop the run (seen once on a test VM). Re-running "up" is safe.
+      register: traefik_up
+      until: traefik_up is succeeded
+      retries: 5
+      delay: 10
+
+    # Picks up a new cert now (not at the end of the play), so the checks below test it
+    - name: Apply certificate changes now
+      ansible.builtin.meta: flush_handlers
+
+    # --- Prove it works
+    - name: HTTP redirects to HTTPS
+      ansible.builtin.uri:
+        url: http://127.0.0.1/
+        follow_redirects: none
+        status_code: [301, 302, 307, 308]
+      register: redirect
+      until: redirect.status in [301, 302, 307, 308]
+      retries: 15
+      delay: 2
+
+    # Full validation by name: proves the cert, the CA trust and /etc/hosts
+    - name: Dashboard served with a valid certificate (401 without password)
+      ansible.builtin.uri:
+        url: "https://{{ traefik_host }}/traefik/api/version"
+        status_code: 401
+      register: dash
+      until: dash.status == 401
+      retries: 15
+      delay: 2
+
+  handlers:
+    # A just-created container already has the new cert: no restart then
+    - name: Restart Traefik
+      when: traefik_up is defined and traefik_up is not changed
+      ansible.builtin.command: docker compose restart traefik
+      args:
+        chdir: "{{ traefik_dir }}"
+      changed_when: true

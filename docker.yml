@@ -1,0 +1,211 @@
+# Install Docker Engine with all data in {{ docker_data_root }}.
+#   ansible-playbook docker.yml
+- name: Install Docker
+  hosts: ci
+  become: true
+
+  vars:
+    docker_distro: "{{ ansible_facts['distribution'] | lower }}"   # ubuntu | debian
+    legacy_storage_config:
+      storage-driver: overlay2
+      features:
+        containerd-snapshotter: false
+    daemon_json: >-
+      {{ docker_daemon_config
+         | combine(docker_daemon_extra)
+         | combine(legacy_storage_config if docker_legacy_storage else {}) }}
+
+  tasks:
+    - name: Supported OS
+      ansible.builtin.assert:
+        that: >-
+          (ansible_facts['distribution'] == 'Ubuntu' and ansible_facts['distribution_version'] in ['24.04', '26.04'])
+          or (ansible_facts['distribution'] == 'Debian' and ansible_facts['distribution_major_version'] in ['12', '13'])
+        fail_msg: "Supported: Ubuntu 24.04/26.04, Debian 12/13. Found {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}."
+
+    - name: Check /srv
+      ansible.builtin.stat:
+        path: /srv
+      register: srv
+
+    - name: /srv must exist
+      ansible.builtin.assert:
+        that: srv.stat.exists and srv.stat.isdir
+        fail_msg: "/srv does not exist. Create (or mount) it before installing Docker."
+
+    - name: Prerequisites
+      ansible.builtin.apt:
+        name: [ca-certificates, curl, python3-debian]
+        update_cache: true
+        cache_valid_time: 3600
+
+    # Config goes in place BEFORE install, so Docker never starts in /var/lib/docker
+    - name: Docker data directory
+      ansible.builtin.file:
+        path: "{{ docker_data_root }}"
+        state: directory
+        mode: "0710"
+
+    - name: /etc/docker
+      ansible.builtin.file:
+        path: /etc/docker
+        state: directory
+        mode: "0755"
+
+    - name: /etc/containerd
+      ansible.builtin.file:
+        path: /etc/containerd
+        state: directory
+        mode: "0755"
+
+    - name: containerd config (image data in {{ containerd_root }})
+      ansible.builtin.copy:
+        dest: /etc/containerd/config.toml
+        mode: "0644"
+        content: |
+          version = 4
+          root = "{{ containerd_root }}"
+          # Docker doesn't need Kubernetes' CRI plugin
+          disabled_plugins = ["io.containerd.grpc.v1.cri"]
+      notify: Restart containerd
+
+    - name: daemon.json
+      ansible.builtin.copy:
+        content: "{{ daemon_json | to_nice_json(indent=2) }}\n"
+        dest: /etc/docker/daemon.json
+        mode: "0644"
+      notify: Restart docker
+
+    - name: Docker apt repository
+      ansible.builtin.deb822_repository:
+        name: docker
+        types: deb
+        uris: "https://download.docker.com/linux/{{ docker_distro }}"
+        suites: "{{ ansible_facts['distribution_release'] }}"
+        components: stable
+        signed_by: "https://download.docker.com/linux/{{ docker_distro }}/gpg"
+      register: docker_repo
+
+    # Priority 1001 = apt installs exactly these versions (also downgrades)
+    # and never upgrades past them. Change versions in group_vars/all.yml.
+    - name: Pin Docker {{ docker_version }}
+      ansible.builtin.copy:
+        dest: /etc/apt/preferences.d/docker-pin
+        mode: "0644"
+        content: |
+          Package: docker-ce docker-ce-cli docker-ce-rootless-extras
+          Pin: version 5:{{ docker_version }}-*
+          Pin-Priority: 1001
+
+          Package: containerd.io
+          Pin: version {{ containerd_version }}-*
+          Pin-Priority: 1001
+
+          Package: docker-buildx-plugin
+          Pin: version {{ docker_buildx_version }}-*
+          Pin-Priority: 1001
+
+          Package: docker-compose-plugin
+          Pin: version {{ docker_compose_version }}-*
+          Pin-Priority: 1001
+      register: docker_pin
+
+    # state: latest = "the pinned version": installs/upgrades/downgrades to it
+    - name: Install Docker
+      ansible.builtin.apt:
+        name: [docker-ce, docker-ce-cli, docker-ce-rootless-extras, containerd.io, docker-buildx-plugin, docker-compose-plugin]
+        state: latest
+        allow_downgrade: true
+        # Refresh when the repo or the pins changed; the Prerequisites task refreshes hourly
+        update_cache: "{{ docker_repo is changed or docker_pin is changed }}"
+
+    - name: Docker enabled and running
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Docker group membership
+      ansible.builtin.user:
+        name: "{{ item }}"
+        groups: docker
+        append: true
+      loop: "{{ docker_users }}"
+
+    # --- Nightly cleanup: pipelines leave images and build cache behind
+    - name: docker-prune service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/docker-prune.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Remove unused Docker images, containers, networks and build cache
+          Requires=docker.service
+          After=docker.service
+
+          [Service]
+          Type=oneshot
+          # Volumes are never pruned. Images used by a container (running or not) are kept.
+          ExecStart=/usr/bin/docker system prune --all --force --filter until={{ docker_prune_until }}
+      notify: Reload systemd
+
+    - name: docker-prune timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/docker-prune.timer
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Run docker-prune {{ docker_prune_schedule }}
+
+          [Timer]
+          OnCalendar={{ docker_prune_schedule }}
+          RandomizedDelaySec=30m
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+      notify: Reload systemd
+
+    - name: Apply config changes now
+      ansible.builtin.meta: flush_handlers
+
+    - name: docker-prune timer enabled
+      ansible.builtin.systemd_service:
+        name: docker-prune.timer
+        state: started
+        enabled: true
+
+    - name: Read docker info
+      ansible.builtin.command: docker info --format json
+      register: info
+      changed_when: false
+
+    - name: Verify
+      vars:
+        d: "{{ info.stdout | from_json }}"
+      ansible.builtin.assert:
+        that:
+          - d.DockerRootDir == docker_data_root
+          - d.ServerVersion == docker_version
+          - d.Driver == ('overlay2' if docker_legacy_storage else 'overlayfs')
+        success_msg: "Docker {{ d.ServerVersion }} | root {{ d.DockerRootDir }} | storage {{ d.Driver }}"
+
+    - name: containerd uses {{ containerd_root }}
+      ansible.builtin.command: containerd config dump
+      register: ctrd
+      changed_when: false
+      failed_when: >-
+        containerd_root not in
+        (ctrd.stdout_lines | select('match', '^root ') | first | default(''))
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+    - name: Restart containerd
+      ansible.builtin.service:
+        name: containerd
+        state: restarted
+    - name: Restart docker
+      ansible.builtin.service:
+        name: docker
+        state: restarted

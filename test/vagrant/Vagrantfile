@@ -1,0 +1,55 @@
+# Test VMs for this repo (VirtualBox). Vagrant only creates the VMs; Ansible
+# then treats them like any other server.
+#
+# Run on the machine that has VirtualBox (e.g. Windows, PowerShell):
+#   1. Copy this folder somewhere local, e.g. C:\vagrant\gitea-woodpecker-stack
+#   2. Put the SSH public key Ansible uses into authorized_key.pub next to this
+#      file (from WSL: cat ~/.ssh/id_ed25519.pub)
+#   3. vagrant up ubuntu24        (or ubuntu26, debian12, debian13)
+#      vagrant destroy -f ubuntu24   to start over
+#
+# Each VM gets a fixed IP on VirtualBox's host-only network, plus NAT for
+# internet access. SSH in as user "vagrant" (passwordless sudo).
+
+VMS = {
+  "ubuntu24" => { box: "bento/ubuntu-24.04", ip: "192.168.56.24", ssh_port: 2224 },
+  "ubuntu26" => { box: "bento/ubuntu-26.04", ip: "192.168.56.26", ssh_port: 2226 },
+  "debian12" => { box: "bento/debian-12",    ip: "192.168.56.12", ssh_port: 2212 },
+  "debian13" => { box: "bento/debian-13",    ip: "192.168.56.13", ssh_port: 2213 },
+}
+
+key_file = File.join(__dir__, "authorized_key.pub")
+unless File.exist?(key_file)
+  abort "Missing #{key_file}: put your SSH public key there (see the top of this file)."
+end
+pubkey = File.read(key_file).strip
+
+Vagrant.configure("2") do |config|
+  VMS.each do |name, vm|
+    config.vm.define name, autostart: false do |m|
+      m.vm.box = vm[:box]
+      m.vm.hostname = name
+      m.vm.network "private_network", ip: vm[:ip]
+      # WSL2 cannot reach the host-only network (192.168.56.x), but it shares
+      # localhost with Windows (mirrored networking): Ansible uses this port.
+      m.vm.network "forwarded_port", id: "ssh", guest: 22, host: vm[:ssh_port],
+        host_ip: "127.0.0.1"
+      m.vm.synced_folder ".", "/vagrant", disabled: true
+
+      m.vm.provider "virtualbox" do |vb|
+        vb.name = "gws-#{name}"
+        vb.cpus = 2
+        vb.memory = 4096
+      end
+
+      # Only what a fresh physical server would also have: your SSH key
+      m.vm.provision "shell", args: [pubkey], inline: <<~SHELL
+        install -d -m 700 -o vagrant -g vagrant /home/vagrant/.ssh
+        grep -qxF "$1" /home/vagrant/.ssh/authorized_keys 2>/dev/null \
+          || echo "$1" >> /home/vagrant/.ssh/authorized_keys
+        chown vagrant:vagrant /home/vagrant/.ssh/authorized_keys
+        chmod 600 /home/vagrant/.ssh/authorized_keys
+      SHELL
+    end
+  end
+end

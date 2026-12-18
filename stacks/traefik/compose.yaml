@@ -1,0 +1,72 @@
+services:
+  traefik:
+    image: traefik:${TRAEFIK_VERSION}
+    restart: unless-stopped
+    command:
+      - --providers.docker.endpoint=unix:///var/run/docker.sock
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=proxy
+      - --providers.file.directory=/config
+      - --providers.file.watch=true
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.web.http.aliasheadersstrategy=delete
+      - --entrypoints.web.forwardedheaders.trustedips=${TRUSTED_IPS}
+      - --entrypoints.websecure.address=:443
+      - --entrypoints.websecure.http.tls=true
+      - --entrypoints.websecure.http.aliasheadersstrategy=delete
+      - --entrypoints.websecure.forwardedheaders.trustedips=${TRUSTED_IPS}
+      - --api.dashboard=true
+      - --api.basepath=/traefik
+      # Logs go to stdout -> Docker json-file (rotated by daemon.json log-opts).
+      # Read with: docker logs traefik-traefik-1
+      - --accesslog=true
+      - --accesslog.fields.names.StartUTC=drop
+      - --log.level=INFO
+    environment:
+      TZ: ${TZ}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Directory mount (not a single file), so edits are seen and hot-reloaded
+      - ./config:/config:ro
+    secrets:
+      - traefik-server-default-cert-pub
+      - traefik-server-default-cert-key
+    networks:
+      proxy:
+        # Containers on the proxy network (Gitea, Woodpecker) reach each other
+        # by their public names through Traefik, whatever DNS the clients use.
+        aliases:
+          - ${GITEA_HOST}
+          - ${WOODPECKER_HOST}
+      # Woodpecker build containers (clone step, builds) find the server's
+      # names here too, and reach nothing but Traefik on this network.
+      ci-builds:
+        aliases:
+          - ${GITEA_HOST}
+          - ${WOODPECKER_HOST}
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.traefik.rule: Host(`${TRAEFIK_HOST}`) && PathPrefix(`/traefik`)
+      traefik.http.routers.traefik.entrypoints: websecure
+      traefik.http.routers.traefik.service: api@internal
+      traefik.http.routers.traefik.middlewares: traefik-auth
+      traefik.http.middlewares.traefik-auth.basicauth.users: ${TRAEFIK_DASHBOARD_USERS}
+
+# File secrets are single-file bind mounts: a replaced cert is only seen after
+# a container restart (traefik.yml's handler does that).
+secrets:
+  traefik-server-default-cert-pub:
+    file: ${TLS_DIR}/server.crt
+  traefik-server-default-cert-key:
+    file: ${TLS_DIR}/server.key
+
+networks:
+  proxy:
+    external: true
+  ci-builds:
+    external: true

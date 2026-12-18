@@ -1,0 +1,2 @@
+# LF everywhere: scripts and vault files break with CRLF (e.g. Git for Windows autocrlf)
+* text=auto eol=lf

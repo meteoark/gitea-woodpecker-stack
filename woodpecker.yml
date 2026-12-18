@@ -1,0 +1,65 @@
+# Woodpecker CI server + agent from stacks/woodpecker. Logs in through the
+# OAuth app that gitea.yml created.
+#   ansible-playbook woodpecker.yml
+- name: Woodpecker
+  hosts: ci
+  become: true
+  tasks:
+    - name: OAuth credentials from gitea.yml
+      ansible.builtin.slurp:
+        src: "{{ gitea_dir }}/woodpecker-oauth.json"
+      register: oauth_raw
+      no_log: true
+
+    - name: Stack directory
+      ansible.builtin.file:
+        path: "{{ woodpecker_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Stack files
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/stacks/woodpecker/"
+        dest: "{{ woodpecker_dir }}/"
+        mode: "0644"
+
+    - name: .env
+      vars:
+        oauth: "{{ oauth_raw.content | b64decode | from_json }}"
+      ansible.builtin.copy:
+        dest: "{{ woodpecker_dir }}/.env"
+        mode: "0600"
+        content: |
+          WOODPECKER_VERSION={{ woodpecker_version }}
+          WOODPECKER_HOST={{ woodpecker_host }}
+          WOODPECKER_ADMIN={{ woodpecker_admins | join(',') }}
+          GITEA_HOST={{ gitea_host }}
+          WOODPECKER_GITEA_CLIENT={{ oauth.client_id }}
+          WOODPECKER_GITEA_SECRET={{ oauth.client_secret }}
+          WOODPECKER_AGENT_SECRET={{ woodpecker_agent_secret }}
+          WOODPECKER_PLUGINS_PRIVILEGED={{ woodpecker_plugins_privileged | join(',') }}
+          WOODPECKER_MAX_WORKFLOWS={{ woodpecker_max_workflows }}
+          TLS_DIR={{ tls_dir }}
+      no_log: true
+
+    - name: Start Woodpecker
+      community.docker.docker_compose_v2:
+        project_src: "{{ woodpecker_dir }}"
+        state: present
+        pull: missing
+      # Retry: one failed DNS lookup or registry hiccup during the image pull
+      # shouldn't stop the run (seen once on a test VM). Re-running "up" is safe.
+      register: woodpecker_up
+      until: woodpecker_up is succeeded
+      retries: 5
+      delay: 10
+
+    - name: Woodpecker healthy through Traefik
+      ansible.builtin.uri:
+        url: "https://{{ woodpecker_host }}/healthz"
+        status_code: [200, 204]
+      register: wp
+      until: wp.status in [200, 204]
+      # Traefik returns 404 until the container's healthcheck reports healthy
+      retries: 40
+      delay: 3

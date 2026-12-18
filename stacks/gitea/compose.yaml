@@ -1,0 +1,39 @@
+services:
+  gitea:
+    image: gitea/gitea:${GITEA_VERSION}
+    restart: unless-stopped
+    environment:
+      USER_UID: "1000"
+      USER_GID: "1000"
+      TZ: ${TZ}
+      GITEA__database__DB_TYPE: sqlite3
+      GITEA__server__DOMAIN: ${GITEA_HOST}
+      GITEA__server__ROOT_URL: https://${GITEA_HOST}/
+      # v1: HTTPS only. Git over SSH would need its own port next to the host's sshd.
+      GITEA__server__DISABLE_SSH: "true"
+      GITEA__security__INSTALL_LOCK: "true"
+      GITEA__service__DISABLE_REGISTRATION: "true"
+      # Container registry (on by default; stated here so it's visible)
+      GITEA__packages__ENABLED: "true"
+      # Webhooks go to Woodpecker, which resolves to Traefik on the proxy network
+      GITEA__webhook__ALLOWED_HOST_LIST: ${WOODPECKER_HOST}
+      # Trust the private CA in addition to the system CAs (Go reads SSL_CERT_DIR)
+      SSL_CERT_DIR: /etc/ssl/certs:/etc/stack-tls
+    volumes:
+      - gitea-data:/data
+      - ${TLS_DIR}/ca.crt:/etc/stack-tls/ca.crt:ro
+    networks:
+      - proxy
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: proxy
+      traefik.http.routers.gitea.rule: Host(`${GITEA_HOST}`)
+      traefik.http.routers.gitea.entrypoints: websecure
+      traefik.http.services.gitea.loadbalancer.server.port: "3000"
+
+volumes:
+  gitea-data:
+
+networks:
+  proxy:
+    external: true
