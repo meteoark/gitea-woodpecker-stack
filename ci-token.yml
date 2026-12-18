@@ -1,0 +1,210 @@
+# A Gitea access token for pipelines (git push/pull, registry push/pull),
+# handed to Woodpecker as a global secret that every repo can use:
+#   from_secret: gitea_token    (name: ci_token_secret)
+# The token belongs to ci_token_user, a bot user created here unless it is the
+# admin. Runs after gitea.yml and woodpecker.yml.
+#   ansible-playbook ci-token.yml
+#
+# Woodpecker never shows a secret's value again, so the secret's note records
+# the token's last 8 characters, which Gitea's token list also shows. When
+# they match, nothing changes; otherwise the token is replaced.
+- name: CI token
+  hosts: ci
+  become: true
+
+  vars:
+    gitea_url: "https://{{ gitea_host }}"
+    woodpecker_url: "https://{{ woodpecker_host }}"
+    gitea_exec: docker compose exec -T -u git gitea gitea
+
+  tasks:
+    # --- Bot user that owns the token
+    - name: List users
+      ansible.builtin.command: "{{ gitea_exec }} admin user list"
+      args:
+        chdir: "{{ gitea_dir }}"
+      register: users
+      changed_when: false
+
+    # Nobody logs in as the bot, so its password is random and never shown.
+    - name: Create bot user {{ ci_token_user }}
+      when: ci_token_user not in (users.stdout_lines[1:] | map('split') | map(attribute=1) | list)
+      ansible.builtin.command: >-
+        {{ gitea_exec }} admin user create
+        --username {{ ci_token_user | quote }} --email {{ ci_token_user_email | quote }}
+        --random-password --must-change-password=false
+      args:
+        chdir: "{{ gitea_dir }}"
+      changed_when: true
+
+    # --- Woodpecker API token for the admin. Woodpecker only knows logins
+    # through Gitea OAuth, so this does what a browser does: log in to Gitea,
+    # open Woodpecker's login (Woodpecker -> Gitea authorize -> back to
+    # Woodpecker with a session cookie), then ask for an API token. The token
+    # is the same on every run (until reset in the Woodpecker UI).
+    # Redirects are followed inside uri: its cookie jar keeps every cookie set
+    # on the way (when it stops at a redirect it returns only the last one).
+    - name: Gitea login as {{ gitea_admin_user }}
+      ansible.builtin.uri:
+        url: "{{ gitea_url }}/user/login"
+        method: POST
+        body_format: form-urlencoded
+        body:
+          user_name: "{{ gitea_admin_user }}"
+          password: "{{ gitea_admin_password }}"
+        follow_redirects: all
+      register: gitea_login
+      no_log: true
+
+    - name: Check Gitea login
+      ansible.builtin.assert:
+        that: gitea_login.redirected   # a failed login shows the form again
+        fail_msg: Gitea rejected {{ gitea_admin_user }}'s password (or the account needs 2FA).
+        quiet: true
+
+    - name: Woodpecker login through Gitea
+      ansible.builtin.uri:
+        url: "{{ woodpecker_url }}/authorize"
+        headers:
+          Cookie: "{{ gitea_login.cookies_string }}"
+        follow_redirects: all
+        return_content: true
+      register: wp_login
+      no_log: true
+
+    # The admin's first Woodpecker login stops at Gitea's "Authorize
+    # Woodpecker?" page (once per OAuth app). Press "Authorize": send the
+    # page's hidden form fields with granted=true.
+    - name: Authorize Woodpecker in Gitea (first login only)  # noqa: jinja[invalid] (lint renders with dummy data)
+      when: not wp_login.url.startswith(woodpecker_url ~ '/')
+      vars:
+        fields: >-
+          {{ wp_login.content | regex_findall('<input type="hidden" name="([^"]+)" value="([^"]*)"') }}
+      ansible.builtin.uri:
+        url: "{{ gitea_url }}/login/oauth/grant"
+        method: POST
+        headers:
+          Cookie: "{{ gitea_login.cookies_string }}"
+        body_format: form-urlencoded
+        body: "{{ dict(fields) | combine({'granted': 'true'}) }}"
+        follow_redirects: all
+      register: wp_grant
+      changed_when: true
+      no_log: true
+
+    - name: Woodpecker session
+      ansible.builtin.set_fact:
+        wp_session: "{{ wp_login if wp_grant is skipped else wp_grant }}"
+      no_log: true
+
+    - name: Check Woodpecker login
+      ansible.builtin.assert:
+        that: wp_session.url.startswith(woodpecker_url ~ '/') and 'user_sess' in wp_session.cookies
+        fail_msg: The login did not come back to Woodpecker (ended at {{ wp_session.url | urlsplit('path') }}).
+        quiet: true
+
+    - name: Woodpecker CSRF token
+      ansible.builtin.uri:
+        url: "{{ woodpecker_url }}/web-config.js"
+        headers:
+          Cookie: "{{ wp_session.cookies_string }}"
+        return_content: true
+      register: wp_config
+      no_log: true
+
+    - name: Woodpecker API token
+      ansible.builtin.uri:
+        url: "{{ woodpecker_url }}/api/user/token"
+        method: POST
+        headers:
+          Cookie: "{{ wp_session.cookies_string }}"
+          X-CSRF-TOKEN: "{{ wp_config.content | regex_search('WOODPECKER_CSRF = \"([^\"]+)\"', '\\1') | first }}"
+        return_content: true
+      register: wp_token
+      no_log: true
+
+    # --- Compare what's there
+    - name: Woodpecker global secrets
+      ansible.builtin.uri:
+        url: "{{ woodpecker_url }}/api/secrets"
+        headers:
+          Authorization: "Bearer {{ wp_token.content }}"
+      register: wp_secrets
+      no_log: true
+
+    - name: Gitea tokens of {{ ci_token_user }}
+      ansible.builtin.uri:
+        url: "{{ gitea_url }}/api/v1/users/{{ ci_token_user }}/tokens"
+        user: "{{ gitea_admin_user }}"
+        password: "{{ gitea_admin_password }}"
+        force_basic_auth: true
+      register: gitea_tokens
+      no_log: true
+
+    - name: Compare token and secret
+      vars:
+        secrets: "{{ wp_secrets.json | selectattr('name', 'eq', ci_token_secret) | list }}"
+        tokens: "{{ gitea_tokens.json | selectattr('name', 'eq', ci_token_name) | list }}"
+      ansible.builtin.set_fact:
+        ci_secret: "{{ secrets | first | default({}) }}"
+        ci_tokens: "{{ tokens }}"
+        ci_token_ok: >-
+          {{ secrets | length == 1 and tokens | length == 1
+             and tokens[0].scopes | sort == ci_token_scopes | sort
+             and ('ends in ' ~ tokens[0].token_last_eight) in secrets[0].note }}
+
+    # --- Replace the token if needed
+    - name: Delete old Gitea token
+      when: not ci_token_ok
+      loop: "{{ ci_tokens }}"
+      loop_control:
+        label: "{{ item.name }}"
+      ansible.builtin.uri:
+        url: "{{ gitea_url }}/api/v1/users/{{ ci_token_user }}/tokens/{{ item.id }}"
+        method: DELETE
+        user: "{{ gitea_admin_user }}"
+        password: "{{ gitea_admin_password }}"
+        force_basic_auth: true
+        status_code: 204
+      changed_when: true
+      no_log: true
+
+    - name: Create Gitea token
+      when: not ci_token_ok
+      ansible.builtin.command: >-
+        {{ gitea_exec }} admin user generate-access-token --raw
+        --username {{ ci_token_user | quote }} --token-name {{ ci_token_name | quote }}
+        --scopes {{ ci_token_scopes | join(',') | quote }}
+      args:
+        chdir: "{{ gitea_dir }}"
+      register: new_token
+      changed_when: true
+      no_log: true
+
+    # --- Write the secret: new value if the token changed, otherwise only
+    # fix events/images if they were edited in the UI.
+    - name: Woodpecker global secret {{ ci_token_secret }}
+      when: >-
+        not ci_token_ok
+        or ci_secret.events | sort != ci_token_events | sort
+        or ci_secret.images | default([], true) | length > 0
+      vars:
+        token: "{{ new_token.stdout | default('') | trim }}"
+        settings:
+          name: "{{ ci_token_secret }}"
+          events: "{{ ci_token_events }}"
+          images: []
+        fresh:
+          value: "{{ token }}"
+          note: >-
+            Gitea token '{{ ci_token_name }}' of {{ ci_token_user }}, ends in {{ token[-8:] }}.
+            Managed by Ansible (ci-token.yml): edits are overwritten.
+      ansible.builtin.uri:
+        url: "{{ woodpecker_url }}/api/secrets{{ ('/' ~ ci_token_secret) if ci_secret else '' }}"
+        method: "{{ 'PATCH' if ci_secret else 'POST' }}"
+        headers:
+          Authorization: "Bearer {{ wp_token.content }}"
+        body_format: json
+        body: "{{ settings | combine(fresh if token else {}) }}"
+      changed_when: true
+      no_log: true

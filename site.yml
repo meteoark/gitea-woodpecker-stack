@@ -1,6 +1,8 @@
-# Full server: Docker -> Traefik (private CA cert) -> Gitea -> Woodpecker.
+# Full server: Docker -> Traefik (private CA cert) -> Gitea -> Woodpecker,
+# then the CI token (Gitea token as a Woodpecker global secret).
 #   ansible-playbook site.yml
 - import_playbook: docker.yml
 - import_playbook: traefik.yml
 - import_playbook: gitea.yml
 - import_playbook: woodpecker.yml
+- import_playbook: ci-token.yml

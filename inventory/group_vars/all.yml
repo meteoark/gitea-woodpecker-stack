@@ -70,3 +70,25 @@ woodpecker_admins: ["{{ gitea_admin_user }}"]   # Gitea usernames
 woodpecker_max_workflows: 2
 woodpecker_plugins_privileged:
   - woodpeckerci/plugin-docker-buildx
+
+# ---- CI token (Woodpecker global secret, see ci-token.yml) ------------------
+# A Gitea token every pipeline gets as `from_secret: <ci_token_secret>`, for
+# git push/pull and registry push/pull. Owned by ci_token_user: a bot user
+# (created if missing) that can only reach repos and orgs you give it access
+# to. Set it to your gitea_admin_user to use the admin instead (then every
+# pipeline can write to everything).
+ci_token_user: ci-bot
+ci_token_user_email: "{{ ci_token_user }}@{{ base_domain }}"
+ci_token_name: woodpecker           # token name in Gitea (user settings > Applications)
+ci_token_secret: gitea_token
+ci_token_scopes: [write:package, write:repository]
+ci_token_events:                    # all pipeline events may use the secret
+  - push
+  - tag
+  - release
+  - pull_request
+  - pull_request_closed
+  - pull_request_metadata
+  - deployment
+  - cron
+  - manual

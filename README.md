@@ -20,7 +20,9 @@ Ansible that turns a fresh Linux server into a self-hosted git + CI box:
 | `traefik.<base_domain>/traefik/` | Traefik dashboard (password protected) |
 
 All three go through Traefik on ports 80/443 of the server. The playbook
-creates the OAuth app in Gitea that Woodpecker logs in with.
+creates the OAuth app in Gitea that Woodpecker logs in with, and a Gitea token
+that every pipeline can use (see [Pipelines: the `gitea_token`
+secret](#pipelines-the-gitea_token-secret)).
 
 ## HTTPS: your own CA
 
@@ -117,6 +119,59 @@ sudo update-ca-certificates
 ```bash
 sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain example.internal-ca.crt
 ```
+
+## Pipelines: the `gitea_token` secret
+
+`ci-token.yml` (part of `site.yml`) creates a Gitea access token and stores it
+in Woodpecker as the **global secret** `gitea_token`: every repo's pipelines
+can use it, for all events. It can push and pull git repos and container
+images (scopes `write:repository`, `write:package`).
+
+The token belongs to the bot user `ci-bot`, which the playbook creates. It can
+only reach what you give it access to:
+
+- its own namespace (`git.<base_domain>/ci-bot/<image>`)
+- repos where you add it as a collaborator with write access
+- organizations where it is in a team with write access (repos and packages)
+
+To use your admin account instead, set `ci_token_user` to your
+`gitea_admin_user`. Then every pipeline can write to every repo and image on
+the server. All settings are in `inventory/group_vars/all.yml` (`ci_token_*`).
+
+```yaml
+steps:
+  - name: publish
+    image: woodpeckerci/plugin-docker-buildx:6.1.2
+    settings:
+      registry: git.example.internal
+      repo: git.example.internal/myorg/myapp
+      tags: latest
+      username: ci-bot
+      password:
+        from_secret: gitea_token
+
+  - name: push a tag
+    image: alpine/git
+    environment:
+      GITEA_TOKEN:
+        from_secret: gitea_token
+    commands:
+      - git tag v$CI_PIPELINE_NUMBER
+      - git push "https://ci-bot:$GITEA_TOKEN@git.example.internal/myorg/myapp.git" v$CI_PIPELINE_NUMBER
+```
+
+The playbook keeps the token and the secret in step: if either is deleted or
+the secret's events are changed in the UI, the next run puts them back. To
+replace the token, delete it and run the playbook again:
+
+```bash
+curl -u <admin> -X DELETE https://git.example.internal/api/v1/users/ci-bot/tokens/woodpecker
+```
+
+To get there, the playbook logs in to Woodpecker as your admin through Gitea
+the way a browser does, and on the first run it presses "Authorize" on Gitea's
+consent page for you. Two-factor authentication on the admin account would
+break this.
 
 ## Testing with Vagrant (optional)
 
