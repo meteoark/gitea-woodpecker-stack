@@ -37,7 +37,16 @@ docker_daemon_config:
   icc: false
   no-new-privileges: true
   live-restore: true
-docker_daemon_extra: {}             # merged into daemon.json, e.g. {bip: 172.31.0.1/24}
+# Extra daemon.json settings. Docker's default IP ranges (172.17.0.0/16 and up)
+# are fine unless your LAN or VPN uses 172.16.0.0/12; then move ALL Docker
+# networks, not only docker0 (bip moves just docker0). Pick ranges your
+# network doesn't use, e.g.:
+#   docker_daemon_extra:
+#     bip: 10.99.0.1/24
+#     default-address-pools:
+#       - {base: 10.100.0.0/16, size: 24}
+# Existing networks keep their range: remove and recreate them after a change.
+docker_daemon_extra: {}
 
 # ---- Certificates (private CA, see scripts/make-ca.sh) ----------------------
 tls_dir: /etc/stack-tls             # server cert + key + ca.crt on the server
