@@ -18,6 +18,10 @@ services:
       - --entrypoints.websecure.http.aliasheadersstrategy=delete
       - --entrypoints.websecure.forwardedheaders.trustedips=${TRUSTED_IPS}
       - --api.dashboard=true
+      # /ping for the healthcheck below, on its own entrypoint that only
+      # listens inside the container
+      - --entrypoints.ping.address=127.0.0.1:8082
+      - --ping.entrypoint=ping
       - --api.basepath=/traefik
       # Logs go to stdout -> Docker json-file (rotated by daemon.json log-opts).
       # Read with: docker logs traefik-traefik-1
@@ -26,6 +30,14 @@ services:
       - --log.level=INFO
     environment:
       TZ: ${TZ}
+    healthcheck:
+      # The healthcheck command reads its own flags, not the ones above
+      test: ["CMD", "traefik", "healthcheck", "--ping", "--ping.entrypoint=ping", "--entrypoints.ping.address=127.0.0.1:8082"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 2s
     ports:
       - "80:80"
       - "443:443"

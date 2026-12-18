@@ -36,6 +36,15 @@ services:
     networks:
       - proxy
       - db
+    # Also fails when Gitea can't reach its database. Traefik sends no
+    # traffic to it until healthy: checks every 2 s while starting.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:3000/api/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
     labels:
       traefik.enable: "true"
       traefik.docker.network: proxy
