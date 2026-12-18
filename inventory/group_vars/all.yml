@@ -1,5 +1,7 @@
 # Defaults. Override per server in inventory/hosts.yml, never edit for one
-# installation here.
+# installation here. Put overrides under the host (next to ansible_host), or
+# in inventory/host_vars/<host>/: Ansible ranks this file above the group
+# "vars:" in hosts.yml, so a default set there is silently ignored.
 
 # ---- Names ------------------------------------------------------------------
 gitea_host: "git.{{ base_domain }}"
@@ -98,3 +100,48 @@ ci_token_events:                    # all pipeline events may use the secret
   - deployment
   - cron
   - manual
+
+# ---- Backups (restic, see backup.yml and restore.yml) -----------------------
+# Off by default. Nightly: Gitea stops, Postgres is dumped, the data volumes
+# and settings go into an encrypted restic repository, Gitea starts again.
+# Vault: backup_password (the repository's password: without it the backups
+# can't be read, so keep a copy outside the server and this inventory).
+backup_enabled: false
+backup_restic_version: "0.20.0"     # restic/restic image, latest as of 2026-12-18
+backup_schedule: "*-*-* 02:30:00"   # systemd OnCalendar
+backup_dir: /var/lib/stack-backup   # dumps, restic cache, restore staging
+
+# Where to: local | sftp | s3
+backup_type: local
+# local: a folder on the server. Best on another disk or a mounted NAS share;
+# on the system disk it doesn't survive that disk.
+backup_local_path: /srv/backup/restic
+# sftp: another machine over SSH. backup.yml makes an SSH key for the server
+# and prints it: add it to ~/.ssh/authorized_keys of backup_sftp_user there.
+backup_sftp_host: ""
+backup_sftp_port: 22
+backup_sftp_user: ""
+backup_sftp_path: ""                # e.g. /srv/backups/git-server (absolute)
+# The target's SSH host key, as a known_hosts line (ssh-keyscan <host>).
+# Empty: read once on the first run and trusted from then on.
+backup_sftp_known_hosts: ""
+# s3: any S3-compatible storage. restic's format, s3:<endpoint>/<bucket>[/<prefix>],
+# e.g. s3:https://s3.eu-central-003.backblazeb2.com/my-bucket/git-server
+# Vault: backup_s3_access_key_id, backup_s3_secret_access_key
+backup_s3_repository: ""
+backup_s3_region: ""                # only if the provider needs one
+
+# Kept by `restic forget --prune` after each backup
+backup_keep_daily: 7
+backup_keep_weekly: 4
+backup_keep_monthly: 6
+# After each backup restic checks the repository's structure, and reads back
+# this share of the stored data (a different random part each night; costs
+# download traffic on S3). "" = structure only.
+backup_check_read_data: "2%"
+
+# Docker volumes saved as files (the Postgres volume is not: it goes in as a dump)
+backup_volumes:
+  - gitea_gitea-data
+  - woodpecker_woodpecker-data
+  - woodpecker_woodpecker-agent

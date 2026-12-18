@@ -17,3 +17,11 @@ woodpecker_agent_secret: CHANGE-ME
 
 # Traefik dashboard login, htpasswd format:  htpasswd -nbB admin 'password'
 traefik_dashboard_users: 'admin:$2y$05$CHANGE-ME'
+
+# Backups (only if backup_enabled, see inventory/group_vars/all.yml).
+# Repository password, 16+ characters: openssl rand -hex 24
+# Keep a copy elsewhere too: without it the backups can't be read.
+# backup_password: CHANGE-ME
+# For backup_type s3:
+# backup_s3_access_key_id: CHANGE-ME
+# backup_s3_secret_access_key: CHANGE-ME

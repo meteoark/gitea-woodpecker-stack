@@ -203,6 +203,64 @@ the way a browser does, and on the first run it presses "Authorize" on Gitea's
 consent page for you. Two-factor authentication on the admin account would
 break this.
 
+## Backups (optional)
+
+Off by default. Switch on with `backup_enabled: true` under your host in
+`inventory/hosts.yml` (next to `ansible_host`; or answer yes in the installer) and a `backup_password` in the vault. Backups
+use [restic](https://restic.net), which encrypts them, stores each piece of
+data only once (thirty nightly backups take little more space than one) and
+deletes old ones by a rule.
+
+Every night (`backup_schedule`, default 02:30) the server:
+
+1. dumps the `woodpecker` database,
+2. stops Gitea, dumps the `gitea` database and copies Gitea's data volume
+   (repos, LFS, container registry, attachments, its `app.ini` with internal
+   keys) plus Woodpecker's volumes, `/srv/stacks` and the certificates into
+   the restic repository, then starts Gitea again: a few seconds offline,
+   so repos, registry and database are saved in one consistent state,
+3. deletes old backups: kept are the last 7 daily, 4 weekly and 6 monthly
+   (`backup_keep_*`),
+4. checks the repository and reads back 2% of it (`backup_check_read_data`).
+
+Where the repository lives (`backup_type`):
+
+| Type | Settings | Notes |
+|---|---|---|
+| `local` | `backup_local_path` | A folder on the server. Use a second disk or a mounted NAS share: on the system disk it dies with that disk. |
+| `sftp` | `backup_sftp_host`, `_user`, `_path`, `_port` | Another machine over SSH. The playbook makes an SSH key for the server and, until the target accepts it, stops and prints the line to add to `~/.ssh/authorized_keys` there. |
+| `s3` | `backup_s3_repository`, vault: `backup_s3_access_key_id`, `backup_s3_secret_access_key` | Any S3-compatible storage (Backblaze B2, Wasabi, MinIO, AWS, ...). Format: `s3:https://<endpoint>/<bucket>/<folder>`. |
+
+On the server, as root:
+
+```bash
+systemctl start stack-backup          # back up now
+journalctl -u stack-backup            # what the last runs did
+cat /var/lib/stack-backup/last-success
+stack-restic snapshots                # list backups (restic with this server's settings)
+```
+
+**Keep a copy of `backup_password` outside the server and outside this
+inventory** (password manager). Without it the backups can't be read. The
+same goes for `inventory/` itself (settings, vault, CA): it's on your
+computer, not in the backup.
+
+### Restoring
+
+`restore.yml` replaces all Gitea and Woodpecker data on a server with a
+backup. On a new server (after a lost disk, say):
+
+1. Use the same `inventory/` as before (names, passwords, CA, backup settings).
+2. `ansible-playbook site.yml`: a working, empty server. With SFTP it stops
+   first and asks you to add the new server's SSH key on the target.
+3. `ansible-playbook restore.yml -e restore_confirm=yes`
+   (an older backup: `-e restore_snapshot=<id>` from `stack-restic snapshots`).
+
+It loads the database dumps, replaces the volumes' contents, and runs
+`site.yml` again at the end so the settings match the restored data. Try a
+restore once on a spare VM: a backup you have never restored is a hope, not a
+backup.
+
 ## Testing with Vagrant (optional)
 
 The playbooks don't care whether the server is a VM or physical. For testing,
@@ -234,7 +292,6 @@ ubuntu24` starts over.
 
 ## Planned
 
-- Backups of Gitea data
 - Updating a running installation
 - Client setup helpers
 

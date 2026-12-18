@@ -18,4 +18,4 @@ jobs:
       - run: cp inventory/hosts.example.yml inventory/hosts.yml
       - run: ansible-lint
       - run: ansible-playbook --syntax-check site.yml
-      - run: bash -n scripts/*.sh .githooks/pre-commit
+      - run: bash -n scripts/*.sh .githooks/pre-commit install.sh

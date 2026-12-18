@@ -1,0 +1,158 @@
+# Restore Gitea and Woodpecker from a backup made by backup.yml: after a lost
+# disk, onto a new server, or back to an earlier state.
+#
+#   1. Same inventory and vault as the old server (names, passwords, CA and
+#      backup settings). For SFTP, the new server makes a new SSH key: add it
+#      on the target (the first site.yml run stops and prints it).
+#   2. ansible-playbook site.yml        (a working, empty server)
+#   3. ansible-playbook restore.yml -e restore_confirm=yes
+#        -e restore_snapshot=<id>      another backup than the newest
+#                                      (list: sudo stack-restic snapshots)
+#
+# REPLACES all Gitea and Woodpecker data on the server with the backup's.
+# Needs free disk space for a second copy of the data while it runs. At the
+# end it runs site.yml again, which matches the settings to the restored data
+# (OAuth app, CI token).
+- name: Restore from backup
+  hosts: ci
+  become: true
+
+  vars:
+    restore_snapshot: latest
+    restore_from_host: "{{ inventory_hostname }}"   # restic host name of the backed-up server
+    stage: "{{ backup_dir }}/restore"
+    src: "{{ stage }}/backup"
+    psql: docker compose exec -T postgres psql -U postgres -X -v ON_ERROR_STOP=1 -At
+    restic_image: "restic/restic:{{ backup_restic_version }}"
+
+  tasks:
+    - name: Confirmed
+      ansible.builtin.assert:
+        that: restore_confirm | default('') == 'yes'
+        fail_msg: >-
+          This replaces all Gitea and Woodpecker data on {{ inventory_hostname }}
+          with the backup. Run with -e restore_confirm=yes to go ahead.
+        quiet: true
+
+    - name: Is backup.yml set up here?
+      ansible.builtin.stat:
+        path: /usr/local/sbin/stack-restic
+      register: wrapper
+
+    - name: Backups set up
+      ansible.builtin.assert:
+        that: wrapper.stat.exists
+        fail_msg: >-
+          stack-restic is missing: set backup_enabled and the backup settings
+          as on the old server, then run site.yml first.
+        quiet: true
+
+    - name: Find the backup
+      ansible.builtin.command: >-
+        stack-restic snapshots --json --host {{ restore_from_host | quote }} {{ restore_snapshot | quote }}
+      register: snaps
+      changed_when: false
+
+    - name: Backup to restore
+      vars:
+        snap: "{{ (snaps.stdout | from_json)[0] | default({}) }}"
+      ansible.builtin.assert:
+        that: snap.id is defined
+        fail_msg: "No backup {{ restore_snapshot }} of host {{ restore_from_host }} (sudo stack-restic snapshots lists them)."
+        success_msg: "Restoring {{ snap.short_id | default('') }} of {{ snap.hostname | default('') }}, made {{ snap.time | default('') }}"
+
+    - name: Empty staging folder
+      ansible.builtin.file:
+        path: "{{ stage }}"
+        state: absent
+
+    - name: Staging folder
+      ansible.builtin.file:
+        path: "{{ stage }}"
+        state: directory
+        mode: "0700"
+
+    - name: Restore the backup into the staging folder
+      ansible.builtin.command: >-
+        stack-restic restore {{ (snaps.stdout | from_json)[0].id }} --target /restore
+      environment:
+        STACK_RESTIC_MOUNTS: "-v {{ stage }}:/restore"
+      changed_when: true
+
+    - name: Restored files are complete
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: "{{ [src ~ '/postgres/gitea.dump', src ~ '/postgres/woodpecker.dump']
+                + backup_volumes | map('regex_replace', '^', src ~ '/volumes/') | list }}"
+      register: restored
+      failed_when: not restored.stat.exists
+
+    - name: Docker volumes exist (made by site.yml)
+      ansible.builtin.command: docker volume inspect {{ item }}
+      loop: "{{ backup_volumes }}"
+      changed_when: false
+
+    # --- From here on the server's data is replaced
+    - name: Stop Woodpecker and Gitea
+      ansible.builtin.command:
+        cmd: docker compose stop
+        chdir: "{{ item }}"
+      loop: ["{{ woodpecker_dir }}", "{{ gitea_dir }}"]
+      changed_when: true
+
+    - name: Empty databases
+      ansible.builtin.command:
+        cmd: "{{ psql }}"
+        chdir: "{{ postgres_dir }}"
+        stdin: |
+          DROP DATABASE IF EXISTS "{{ item }}" WITH (FORCE);
+          CREATE DATABASE "{{ item }}" OWNER "{{ item }}";
+      loop: [gitea, woodpecker]
+      changed_when: true
+
+    - name: Load the database dumps
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail;
+          docker compose exec -T postgres
+          pg_restore -U postgres -d {{ item }} --exit-on-error --single-transaction
+          < {{ src }}/postgres/{{ item }}.dump
+        chdir: "{{ postgres_dir }}"
+        executable: /bin/bash
+      loop: [gitea, woodpecker]
+      changed_when: true
+
+    # The restic image has a shell and cp; cp -a keeps owners and modes
+    - name: Replace the volumes' contents
+      ansible.builtin.command: >-
+        docker run --rm --network none --entrypoint sh
+        -v {{ item }}:/dst -v {{ src }}/volumes/{{ item }}:/src:ro
+        {{ restic_image }} -c 'find /dst -mindepth 1 -delete && cp -a /src/. /dst/'
+      loop: "{{ backup_volumes }}"
+      changed_when: true
+
+    # Gitea's OAuth app for Woodpecker came back with its database; its
+    # secret is only in this file. (.env files and certificates are made by
+    # site.yml from the inventory.)
+    - name: Woodpecker's OAuth credentials
+      ansible.builtin.copy:
+        src: "{{ src }}/stacks/gitea/woodpecker-oauth.json"
+        dest: "{{ gitea_dir }}/woodpecker-oauth.json"
+        remote_src: true
+        mode: "0600"
+      failed_when: false
+
+    - name: Start Gitea and Woodpecker
+      ansible.builtin.command:
+        cmd: docker compose start
+        chdir: "{{ item }}"
+      loop: ["{{ gitea_dir }}", "{{ woodpecker_dir }}"]
+      changed_when: true
+
+    - name: Remove the staging folder
+      ansible.builtin.file:
+        path: "{{ stage }}"
+        state: absent
+
+# Settings that depend on the data (OAuth client in Woodpecker's .env, CI token)
+- import_playbook: site.yml

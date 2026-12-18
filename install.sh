@@ -219,6 +219,76 @@ else
     echo "That doesn't look like an e-mail address."
   done
 
+  step "Backups (optional)"
+  echo "Nightly encrypted backups with restic: databases, repos, registry and"
+  echo "settings. Gitea is offline for a few seconds while it runs. Can also"
+  echo "be switched on later in $hosts_file (see README, \"Backups\")."
+  backup_type=
+  if confirm "Set up nightly backups?" N; then
+    echo "  1) A folder on the server (best: a second disk or a mounted NAS share)"
+    echo "  2) Another machine over SFTP (SSH)"
+    echo "  3) S3-compatible storage (Backblaze B2, Wasabi, MinIO, AWS, ...)"
+    while :; do
+      ask choice "Choose 1, 2 or 3" 1
+      case $choice in 1) backup_type=local ;; 2) backup_type=sftp ;; 3) backup_type=s3 ;; *) continue ;; esac
+      break
+    done
+    case $backup_type in
+      local)
+        echo "A folder on the system disk does not survive that disk failing."
+        while :; do
+          ask backup_local_path "Folder on the server" /srv/backup/restic
+          [[ $backup_local_path =~ ^/[A-Za-z0-9._/-]+$ ]] && break
+          echo "An absolute path (letters, digits, . _ - /)."
+        done ;;
+      sftp)
+        while :; do
+          ask backup_sftp_host "Backup machine (IP or name)"
+          [[ $backup_sftp_host =~ ^[A-Za-z0-9.:-]+$ ]] && break
+          echo "An IP address or host name."
+        done
+        while :; do
+          ask backup_sftp_user "SSH user there"
+          [[ $backup_sftp_user =~ ^[a-z_][a-z0-9_-]*$ ]] && break
+          echo "A Linux user name (lowercase letters, digits, _ -)."
+        done
+        while :; do
+          ask backup_sftp_port "SSH port there" 22
+          [[ $backup_sftp_port =~ ^[0-9]+$ ]] && break
+        done
+        while :; do
+          ask backup_sftp_path "Folder there (absolute)" "/home/$backup_sftp_user/backups/$host"
+          [[ $backup_sftp_path =~ ^/[A-Za-z0-9._/-]+$ ]] && break
+          echo "An absolute path (letters, digits, . _ - /)."
+        done ;;
+      s3)
+        echo "Format: s3:https://<endpoint>/<bucket>/<folder>, for example"
+        echo "  s3:https://s3.eu-central-003.backblazeb2.com/my-bucket/git-server"
+        while :; do
+          ask backup_s3_repository "Repository"
+          [[ $backup_s3_repository =~ ^s3:https?://[^[:space:]\'\"]+$ ]] && break
+          echo "Starts with s3:https:// (no spaces or quotes)."
+        done
+        while :; do
+          ask backup_s3_key_id "Access key ID"
+          [[ $backup_s3_key_id =~ ^[A-Za-z0-9/+=._-]+$ ]] && break
+          echo "Letters, digits and / + = . _ - only."
+        done
+        while :; do
+          read -rsp "Secret access key: " backup_s3_secret || die "No answer (input ended)."; echo
+          [[ $backup_s3_secret =~ ^[A-Za-z0-9/+=._-]+$ ]] && break
+          echo "Letters, digits and / + = . _ - only."
+        done ;;
+    esac
+    backup_pw=$(random_pw)
+    # Shown now: with SFTP the first run stops before the summary at the end
+    echo
+    bold "Backup password: $backup_pw"
+    echo "Save it now (password manager), outside this computer: without it"
+    echo "the backups can't be read, e.g. after this computer is lost too."
+    read -rp "Press Enter when saved. " _ || die "No answer (input ended)."
+  fi
+
   step "Vault password"
   echo "All passwords and the CA key are stored encrypted with this password"
   echo "(ansible-vault). You need it for every later run: keep it safe."
@@ -253,6 +323,12 @@ else
   echo "  Gitea:         https://git.$base_domain"
   echo "  Woodpecker CI: https://ci.$base_domain"
   echo "  Admin:         $admin_user <$admin_email>"
+  case $backup_type in
+    local) echo "  Backups:       nightly to $backup_local_path on the server" ;;
+    sftp)  echo "  Backups:       nightly to $backup_sftp_user@$backup_sftp_host:$backup_sftp_path" ;;
+    s3)    echo "  Backups:       nightly to $backup_s3_repository" ;;
+    *)     echo "  Backups:       off" ;;
+  esac
   confirm "Write the settings and install?" || die "Nothing written."
 
   # ---- Write settings -------------------------------------------------------
@@ -279,6 +355,21 @@ else
       echo "          ansible_user: $ssh_user"
       [ "$ssh_port" = 22 ] || echo "          ansible_port: $ssh_port"
     fi
+    # Settings that override inventory/group_vars/all.yml go here, under the
+    # host: Ansible ranks group_vars/all.yml above the group "vars:" below
+    if [ -n "$backup_type" ]; then
+      echo "          backup_enabled: true"
+      echo "          backup_type: $backup_type"
+      case $backup_type in
+        local) echo "          backup_local_path: '$backup_local_path'" ;;
+        sftp)
+          echo "          backup_sftp_host: '$backup_sftp_host'"
+          echo "          backup_sftp_user: '$backup_sftp_user'"
+          echo "          backup_sftp_port: $backup_sftp_port"
+          echo "          backup_sftp_path: '$backup_sftp_path'" ;;
+        s3) echo "          backup_s3_repository: '$backup_s3_repository'" ;;
+      esac
+    fi
     echo "      vars:"
     echo "        base_domain: $base_domain"
     echo "        server_ip: $server_ip"
@@ -303,6 +394,15 @@ else
     echo
     echo "# Traefik dashboard login: admin / $traefik_pw"
     echo "traefik_dashboard_users: '$traefik_line'"
+    if [ -n "$backup_type" ]; then
+      echo
+      echo "# Backup repository password: without it the backups can't be read"
+      echo "backup_password: '$backup_pw'"
+      if [ "$backup_type" = s3 ]; then
+        echo "backup_s3_access_key_id: '$backup_s3_key_id'"
+        echo "backup_s3_secret_access_key: '$backup_s3_secret'"
+      fi
+    fi
   } | ansible-vault encrypt --output "$host_dir/vault.yml" - >/dev/null \
     || die "ansible-vault encrypt failed"
   echo "Written: $hosts_file, $host_dir/vault.yml (encrypted)"
@@ -336,6 +436,11 @@ else
   export ANSIBLE_BECOME_ASK_PASS=true
 fi
 echo "This takes a few minutes the first time."
+if [ "${backup_type:-}" = sftp ]; then
+  echo "SFTP backups: the first run stops at the end and prints a line (this"
+  echo "server's SSH key) to add to ~/.ssh/authorized_keys on the backup machine."
+  echo "Add it, then run ./install.sh again."
+fi
 ansible-playbook site.yml
 
 # ---- Done -------------------------------------------------------------------
@@ -362,6 +467,7 @@ if [ "$new_setup" = true ]; then
   bold "Save these now (in a password manager):"
   echo "  Gitea admin:        $admin_user / $gitea_pw"
   echo "  Traefik dashboard:  admin / $traefik_pw"
+  [ -z "$backup_type" ] || echo "  Backup password:    $backup_pw   (keep a copy outside this computer too)"
   if [ "$vault_pw_generated" = true ]; then
     echo "  Vault password:     $vault_pw"
   else

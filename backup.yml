@@ -1,0 +1,356 @@
+# Nightly backups with restic (optional: backup_enabled). Settings: the
+# "Backups" part of inventory/group_vars/all.yml. Restore: restore.yml.
+#   ansible-playbook backup.yml
+#
+# On the server, as root:
+#   systemctl start stack-backup      back up now (log: journalctl -u stack-backup)
+#   stack-restic snapshots            list the backups
+#   cat /var/lib/stack-backup/last-success
+- name: Backups
+  hosts: ci
+  become: true
+
+  vars:
+    conf_dir: /etc/stack-backup                 # restic.env, ssh/ (0700)
+    backup_host: "{{ inventory_hostname }}"     # restic's host name for this server's snapshots
+    restic_image: "restic/restic:{{ backup_restic_version }}"
+    backup_repository: >-
+      {{ {'local': backup_local_path,
+          'sftp': 'sftp:backup-target:' ~ backup_sftp_path,
+          's3': backup_s3_repository}[backup_type] | default('') }}
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+  tasks:
+    - name: Backups switched off
+      when: not backup_enabled
+      block:
+        - name: Is there a backup timer from earlier?
+          ansible.builtin.stat:
+            path: /etc/systemd/system/stack-backup.timer
+          register: old_timer
+
+        - name: Backup timer stopped and disabled (files and repository are kept)
+          when: old_timer.stat.exists
+          ansible.builtin.systemd_service:
+            name: stack-backup.timer
+            state: stopped
+            enabled: false
+
+        - name: Nothing more to do
+          ansible.builtin.meta: end_host
+
+    - name: Backup settings are complete
+      ansible.builtin.assert:
+        that:
+          - backup_type in ['local', 'sftp', 's3']
+          - backup_password | default('') | length >= 16
+          - backup_type != 'local' or backup_local_path is match('^/')
+          - backup_type != 'sftp' or (backup_sftp_host | length > 0
+            and backup_sftp_user | length > 0 and backup_sftp_path is match('^/'))
+          - backup_type != 's3' or (backup_s3_repository is match('^s3:')
+            and backup_s3_access_key_id | default('') | length > 0
+            and backup_s3_secret_access_key | default('') | length > 0)
+        fail_msg: >-
+          Check the backup settings (inventory/group_vars/all.yml, "Backups"):
+          backup_type is local, sftp or s3 with its settings filled in (paths
+          absolute), and the vault has backup_password (16+ characters) and
+          for s3 backup_s3_access_key_id and backup_s3_secret_access_key.
+        quiet: true
+
+    - name: Directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop:
+        - "{{ conf_dir }}"
+        - "{{ backup_dir }}"
+        - "{{ backup_dir }}/cache"
+
+    - name: Local repository folder
+      when: backup_type == 'local'
+      ansible.builtin.file:
+        path: "{{ backup_local_path }}"
+        state: directory
+        mode: "0700"
+
+    # --- SFTP: the server's own SSH key and the target's host key
+    - name: SFTP
+      when: backup_type == 'sftp'
+      block:
+        - name: SSH directory
+          ansible.builtin.file:
+            path: "{{ conf_dir }}/ssh"
+            state: directory
+            mode: "0700"
+
+        - name: SSH key of this server for the backup target
+          ansible.builtin.command:
+            cmd: >-
+              ssh-keygen -q -t ed25519 -N '' -C 'stack-backup@{{ inventory_hostname }}'
+              -f {{ conf_dir }}/ssh/id_ed25519
+            creates: "{{ conf_dir }}/ssh/id_ed25519"
+
+        - name: SSH config (repository host "backup-target")
+          ansible.builtin.copy:
+            dest: "{{ conf_dir }}/ssh/config"
+            mode: "0600"
+            content: |
+              Host backup-target
+                HostName {{ backup_sftp_host }}
+                Port {{ backup_sftp_port }}
+                User {{ backup_sftp_user }}
+                IdentityFile /root/.ssh/id_ed25519
+                IdentitiesOnly yes
+                BatchMode yes
+                UserKnownHostsFile /root/.ssh/known_hosts
+                StrictHostKeyChecking yes
+                ServerAliveInterval 60
+
+        - name: Target host key from the settings
+          when: backup_sftp_known_hosts | length > 0
+          ansible.builtin.copy:
+            dest: "{{ conf_dir }}/ssh/known_hosts"
+            mode: "0600"
+            content: "{{ backup_sftp_known_hosts | trim }}\n"
+
+        - name: Is the target's host key known?
+          ansible.builtin.stat:
+            path: "{{ conf_dir }}/ssh/known_hosts"
+          register: known_hosts
+
+        # Trust on first use: read once, then a changed key fails the backup
+        - name: Read the target's host key (first run)
+          when: not known_hosts.stat.exists
+          ansible.builtin.command: >-
+            ssh-keyscan -T 10 -t ed25519,ecdsa,rsa -p {{ backup_sftp_port }} {{ backup_sftp_host | quote }}
+          register: keyscan
+          changed_when: false
+          failed_when: keyscan.stdout | length == 0
+          # Seen once on a fresh test VM: no answer, then fine a minute later
+          until: keyscan.stdout | length > 0
+          retries: 5
+          delay: 10
+
+        # For ports other than 22 the lines read "[host]:port", which is
+        # also what ssh looks up
+        - name: Store the target's host key
+          when: not known_hosts.stat.exists
+          ansible.builtin.copy:
+            dest: "{{ conf_dir }}/ssh/known_hosts"
+            mode: "0600"
+            content: "{{ keyscan.stdout }}\n"
+
+        - name: Public key of this server
+          ansible.builtin.slurp:
+            src: "{{ conf_dir }}/ssh/id_ed25519.pub"
+          register: sftp_pubkey
+
+    # --- restic
+    - name: Write restic.env (repository and its password)
+      ansible.builtin.copy:
+        dest: "{{ conf_dir }}/restic.env"
+        mode: "0600"
+        # docker --env-file: one VAR=value per line, taken literally (no quotes)
+        content: |
+          RESTIC_REPOSITORY={{ backup_repository }}
+          RESTIC_PASSWORD={{ backup_password }}
+          {% if backup_type == 's3' %}
+          AWS_ACCESS_KEY_ID={{ backup_s3_access_key_id }}
+          AWS_SECRET_ACCESS_KEY={{ backup_s3_secret_access_key }}
+          {% if backup_s3_region %}
+          AWS_DEFAULT_REGION={{ backup_s3_region }}
+          {% endif %}
+          {% endif %}
+      no_log: true
+
+    - name: Write stack-restic (restic with this server's repository)
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/stack-restic
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          # restic ({{ restic_image }}) with this server's backup repository.
+          # Written by backup.yml. As root, e.g.:
+          #   stack-restic snapshots
+          #   stack-restic ls latest
+          #   stack-restic stats
+          # A restore target must be mounted into the container:
+          #   STACK_RESTIC_MOUNTS="-v /tmp/r:/tmp/r" stack-restic restore latest --target /tmp/r
+          # Give up after N seconds (restic itself retries failing requests
+          # for about 15 minutes):
+          #   STACK_RESTIC_TIMEOUT=60 stack-restic snapshots
+          set -euo pipefail
+          # Extra "docker run" options, split on spaces
+          read -ra extra <<<"${STACK_RESTIC_MOUNTS:-}"
+          cmd=()
+          if [ -n "${STACK_RESTIC_TIMEOUT:-}" ]; then
+            extra+=(--entrypoint timeout)
+            cmd=("$STACK_RESTIC_TIMEOUT" restic)
+          fi
+          # --init: a real PID 1, so signals and timeout's exit code (143) work
+          exec docker run --rm -i --init --network host \
+            --env-file {{ conf_dir }}/restic.env \
+            -v {{ backup_dir }}/cache:/root/.cache/restic \
+          {% if backup_type == 'local' %}
+            -v {{ backup_local_path }}:{{ backup_local_path }} \
+          {% elif backup_type == 'sftp' %}
+            -v {{ conf_dir }}/ssh:/root/.ssh:ro \
+          {% endif %}
+            "${extra[@]}" {{ restic_image }} "${cmd[@]}" "$@"
+
+    - name: Write stack-backup (the nightly backup)
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/stack-backup
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          # Backup of Gitea and Woodpecker into the restic repository.
+          # Written by backup.yml; run by stack-backup.timer. By hand:
+          #   systemctl start stack-backup
+          set -euo pipefail
+          dir={{ backup_dir }}
+          host={{ backup_host }}
+          dump=$dir/dump
+
+          exec 9>"$dir/lock"
+          flock -n 9 || { echo "Another backup is running."; exit 1; }
+
+          pg() { docker compose --project-directory {{ postgres_dir }} exec -T postgres "$@"; }
+          gitea() { docker compose --project-directory {{ gitea_dir }} "$@"; }
+
+          # Gitea is started again whatever happens, if it was running before
+          gitea_was_running=$(gitea ps --status running --quiet gitea)
+          cleanup() {
+            rm -rf "$dump"
+            if [ -n "$gitea_was_running" ] && [ -z "$(gitea ps --status running --quiet gitea)" ]; then
+              echo "Starting Gitea"
+              gitea start
+            fi
+          }
+          trap cleanup EXIT
+
+          rm -rf "$dump"
+          install -d -m 0700 "$dump"
+          mounts="-v $dump:/backup/postgres:ro -v /srv/stacks:/backup/stacks:ro -v {{ tls_dir }}:/backup/tls:ro"
+          for v in {{ backup_volumes | join(' ') }}; do
+            # docker run would quietly create a missing volume
+            docker volume inspect "$v" >/dev/null || { echo "Docker volume $v not found."; exit 1; }
+            mounts+=" -v $v:/backup/volumes/$v:ro"
+          done
+
+          echo "Dumping Postgres: roles, woodpecker"
+          pg pg_dumpall -U postgres --globals-only >"$dump/globals.sql"
+          pg pg_dump -U postgres -Fc woodpecker >"$dump/woodpecker.dump"
+
+          # Stopped, so repos, registry and database are saved in one state
+          echo "Stopping Gitea"
+          gitea stop gitea
+          echo "Dumping Postgres: gitea"
+          pg pg_dump -U postgres -Fc gitea >"$dump/gitea.dump"
+          STACK_RESTIC_MOUNTS=$mounts stack-restic backup --host "$host" /backup
+          cleanup
+
+          echo "Removing old backups"
+          stack-restic forget --host "$host" --prune \
+            --keep-daily {{ backup_keep_daily }} \
+            --keep-weekly {{ backup_keep_weekly }} \
+            --keep-monthly {{ backup_keep_monthly }}
+          echo "Checking the repository"
+          stack-restic check{{ (' --read-data-subset ' ~ backup_check_read_data) if backup_check_read_data else '' }}
+
+          date -Is >"$dir/last-success"
+          echo "Backup done."
+
+    - name: Backup service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/stack-backup.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Back up Gitea and Woodpecker (restic)
+          Requires=docker.service
+          After=docker.service
+
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/sbin/stack-backup
+      notify: Reload systemd
+
+    - name: Backup timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/stack-backup.timer
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Run stack-backup {{ backup_schedule }}
+
+          [Timer]
+          OnCalendar={{ backup_schedule }}
+          # Missed (server off): run at the next boot
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+      notify: Reload systemd
+
+    - name: Apply systemd changes now
+      ansible.builtin.meta: flush_handlers
+
+    - name: Pull {{ restic_image }}
+      community.docker.docker_image_pull:
+        name: "{{ restic_image }}"
+        pull: not_present
+      register: restic_pull
+      until: restic_pull is succeeded
+      retries: 5
+      delay: 10
+
+    # restic exits 10 when there is no repository at that place yet. A
+    # missing S3 bucket instead makes it retry for minutes: the time limit
+    # ends that (restic then exits 1, so its message decides), and init
+    # creates the bucket.
+    - name: Does the repository exist?
+      ansible.builtin.command: stack-restic cat config
+      environment:
+        STACK_RESTIC_TIMEOUT: "120"
+      register: repo_check
+      changed_when: false
+      failed_when: false
+
+    - name: Repository status
+      ansible.builtin.set_fact:
+        repo_missing: >-
+          {{ repo_check.rc == 10 or (backup_type == 's3'
+             and 'bucket does not exist' in repo_check.stderr) }}
+
+    - name: Repository not reachable
+      when: repo_check.rc != 0 and not repo_missing | bool
+      ansible.builtin.fail:
+        msg: >-
+          restic can't open {{ backup_repository }}:
+          {{ repo_check.stderr | default('') | trim }}
+          {% if backup_type == 'sftp' %}
+          Has the target got this server's key? Add this line to
+          ~{{ backup_sftp_user }}/.ssh/authorized_keys on {{ backup_sftp_host }}
+          ("restrict" allows SFTP but no shell features):
+          restrict {{ sftp_pubkey.content | b64decode | trim }}
+          {% endif %}
+          A wrong password (backup_password) for an existing repository also ends here.
+
+    - name: Create the repository
+      when: repo_missing | bool
+      ansible.builtin.command: stack-restic init
+      environment:
+        STACK_RESTIC_TIMEOUT: "120"
+      changed_when: true
+
+    - name: Backup timer enabled
+      ansible.builtin.systemd_service:
+        name: stack-backup.timer
+        state: started
+        enabled: true

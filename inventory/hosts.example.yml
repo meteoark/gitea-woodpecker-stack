@@ -6,6 +6,9 @@ all:
         ci1:                          # also the folder name in inventory/host_vars/
           ansible_host: 192.0.2.10    # server IP or name, as reachable over SSH
           ansible_user: admin         # SSH user with sudo
+          # Changes to defaults from inventory/group_vars/all.yml go here,
+          # under the host (in "vars:" below they would be ignored), e.g.:
+          # backup_enabled: true
       vars:
         # All names are <service>.<base_domain>. Use a name you own, or
         # <name>.internal (reserved for private networks). Needs at least
