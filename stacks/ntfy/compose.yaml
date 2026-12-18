@@ -1,0 +1,36 @@
+services:
+  ntfy:
+    image: binwiederhier/ntfy:${NTFY_VERSION}
+    command: serve
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ}
+    volumes:
+      # server.yml, written by ntfy.yml. Directory mount (not the single file),
+      # like Traefik's config. ntfy reads it only at start: ntfy.yml restarts it.
+      - ./config:/etc/ntfy:ro
+      # user.db, cache.db, webpush.db, attachments
+      - ntfy-data:/var/lib/ntfy
+    networks:
+      - proxy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      # Checks every 2 s while starting, so Traefik routes to it within seconds
+      start_interval: 2s
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: proxy
+      traefik.http.routers.ntfy.rule: Host(`${NTFY_HOST}`)
+      traefik.http.routers.ntfy.entrypoints: websecure
+      traefik.http.services.ntfy.loadbalancer.server.port: "80"
+
+volumes:
+  ntfy-data:
+
+networks:
+  proxy:
+    external: true

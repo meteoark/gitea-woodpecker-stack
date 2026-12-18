@@ -1,0 +1,7 @@
+# Added by homepage.yml when homepage_auth is true: same login as the
+# Traefik dashboard.
+services:
+  homepage:
+    labels:
+      traefik.http.routers.homepage.middlewares: homepage-auth
+      traefik.http.middlewares.homepage-auth.basicauth.users: ${TRAEFIK_DASHBOARD_USERS}

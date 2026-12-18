@@ -45,6 +45,13 @@ random_pw() {
 a = string.ascii_letters + string.digits
 print("".join(secrets.choice(a) for _ in range(24)))'
 }
+# ntfy access token: "tk_" + 29 lowercase letters/digits
+ntfy_token() {
+  python3 -c 'import secrets, string
+a = string.ascii_lowercase + string.digits
+print("tk_" + "".join(secrets.choice(a) for _ in range(29)))'
+}
+
 # htpasswd line for the Traefik dashboard: bcrypt if any tool here can do it,
 # else apr1 (MD5-based, also accepted by Traefik)
 htpasswd_line() {   # user password
@@ -380,6 +387,7 @@ else
   gitea_pw=$(random_pw)
   traefik_pw=$(random_pw)
   traefik_line=$(htpasswd_line admin "$traefik_pw")
+  ntfy_pw=$(random_pw)
   {
     echo "# Written by install.sh on $(date -I). Open with:"
     echo "#   ansible-vault edit $host_dir/vault.yml"
@@ -394,6 +402,11 @@ else
     echo
     echo "# Traefik dashboard login: admin / $traefik_pw"
     echo "traefik_dashboard_users: '$traefik_line'"
+    echo
+    echo "# ntfy: login of the web/phone app (admin / ntfy_admin_password) and the"
+    echo "# token senders such as Woodpecker use"
+    echo "ntfy_admin_password: '$ntfy_pw'"
+    echo "ntfy_publish_token: '$(ntfy_token)'"
     if [ -n "$backup_type" ]; then
       echo
       echo "# Backup repository password: without it the backups can't be read"
@@ -450,12 +463,14 @@ bold "Done."
 echo
 echo "Open:  https://git.$base_domain   (Gitea)"
 echo "       https://ci.$base_domain    (Woodpecker CI, log in with Gitea)"
+echo "       https://home.$base_domain  (start page with links and status)"
+echo "       https://ntfy.$base_domain  (notifications)"
 echo "       https://traefik.$base_domain/traefik/dashboard/   (Traefik dashboard)"
 echo
 echo "Before that, on each computer that uses the server:"
 echo "  1. DNS: point the names at $server_ip, e.g. this line in the hosts file"
 printf '%s\n' '     (Windows: C:\Windows\System32\drivers\etc\hosts, as administrator):'
-echo "       $server_ip  git.$base_domain  ci.$base_domain  traefik.$base_domain"
+echo "       $server_ip  git.$base_domain  ci.$base_domain  home.$base_domain  ntfy.$base_domain  traefik.$base_domain"
 echo "  2. Trust the CA certificate $ca_crt"
 echo "     (see \"Trusting the CA on clients\" in README.md)."
 if [ "$mode" = local ]; then
@@ -467,6 +482,7 @@ if [ "$new_setup" = true ]; then
   bold "Save these now (in a password manager):"
   echo "  Gitea admin:        $admin_user / $gitea_pw"
   echo "  Traefik dashboard:  admin / $traefik_pw"
+  echo "  ntfy:               admin / $ntfy_pw"
   [ -z "$backup_type" ] || echo "  Backup password:    $backup_pw   (keep a copy outside this computer too)"
   if [ "$vault_pw_generated" = true ]; then
     echo "  Vault password:     $vault_pw"

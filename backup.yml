@@ -222,15 +222,27 @@
 
           pg() { docker compose --project-directory {{ postgres_dir }} exec -T postgres "$@"; }
           gitea() { docker compose --project-directory {{ gitea_dir }} "$@"; }
+          {% if ntfy_enabled %}
+          ntfy() { docker compose --project-directory {{ ntfy_dir }} "$@"; }
+          {% endif %}
 
-          # Gitea is started again whatever happens, if it was running before
+          # Gitea (and ntfy) are started again whatever happens, if they were running before
           gitea_was_running=$(gitea ps --status running --quiet gitea)
+          {% if ntfy_enabled %}
+          ntfy_was_running=$(ntfy ps --status running --quiet ntfy)
+          {% endif %}
           cleanup() {
             rm -rf "$dump"
             if [ -n "$gitea_was_running" ] && [ -z "$(gitea ps --status running --quiet gitea)" ]; then
               echo "Starting Gitea"
               gitea start
             fi
+          {% if ntfy_enabled %}
+            if [ -n "$ntfy_was_running" ] && [ -z "$(ntfy ps --status running --quiet ntfy)" ]; then
+              echo "Starting ntfy"
+              ntfy start
+            fi
+          {% endif %}
           }
           trap cleanup EXIT
 
@@ -250,6 +262,11 @@
           # Stopped, so repos, registry and database are saved in one state
           echo "Stopping Gitea"
           gitea stop gitea
+          {% if ntfy_enabled %}
+          # Its SQLite files (users, web push subscriptions) are copied as files
+          echo "Stopping ntfy"
+          ntfy stop ntfy
+          {% endif %}
           echo "Dumping Postgres: gitea"
           pg pg_dump -U postgres -Fc gitea >"$dump/gitea.dump"
           STACK_RESTIC_MOUNTS=$mounts stack-restic backup --host "$host" /backup

@@ -67,7 +67,7 @@
       ansible.builtin.lineinfile:
         path: /etc/hosts
         regexp: '^127\.0\.1\.2\s'
-        line: "127.0.1.2 {{ gitea_host }} {{ woodpecker_host }} {{ traefik_host }}"
+        line: "127.0.1.2 {{ gitea_host }} {{ woodpecker_host }} {{ traefik_host }} {{ ntfy_host }} {{ homepage_host }}"
 
     # --- Server certificate: key stays on the server, the CA signs on the
     # control machine (the CA key never leaves it)
@@ -170,6 +170,8 @@
           TRAEFIK_HOST={{ traefik_host }}
           GITEA_HOST={{ gitea_host }}
           WOODPECKER_HOST={{ woodpecker_host }}
+          NTFY_HOST={{ ntfy_host }}
+          HOMEPAGE_HOST={{ homepage_host }}
           TLS_DIR={{ tls_dir }}
           TZ={{ timezone }}
           TRUSTED_IPS={{ traefik_trusted_ips | join(',') }}

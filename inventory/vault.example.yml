@@ -18,6 +18,12 @@ woodpecker_agent_secret: CHANGE-ME
 # Traefik dashboard login, htpasswd format:  htpasswd -nbB admin 'password'
 traefik_dashboard_users: 'admin:$2y$05$CHANGE-ME'
 
+# ntfy (notifications): password of ntfy_admin_user (web app and phone app,
+# 12+ characters), and the token senders use: "tk_" + 29 lowercase letters
+# or digits:  echo tk_$(LC_ALL=C tr -dc a-z0-9 </dev/urandom | head -c 29)
+ntfy_admin_password: CHANGE-ME
+ntfy_publish_token: tk_CHANGE-ME
+
 # Backups (only if backup_enabled, see inventory/group_vars/all.yml).
 # Repository password, 16+ characters: openssl rand -hex 24
 # Keep a copy elsewhere too: without it the backups can't be read.

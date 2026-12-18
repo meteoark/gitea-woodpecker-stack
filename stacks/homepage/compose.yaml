@@ -1,0 +1,57 @@
+services:
+  homepage:
+    image: ghcr.io/gethomepage/homepage:${HOMEPAGE_VERSION}
+    restart: unless-stopped
+    depends_on:
+      - docker-proxy
+    environment:
+      TZ: ${TZ}
+      HOMEPAGE_ALLOWED_HOSTS: ${HOMEPAGE_HOST}
+      # Not root: the docker socket stays behind docker-proxy
+      PUID: "65534"
+      PGID: "65534"
+      # Logs to docker logs only, so the config folder can stay read-only
+      LOG_TARGETS: stdout
+      # Status checks of https://git.<domain> etc. trust the private CA
+      NODE_EXTRA_CA_CERTS: /etc/stack-tls/ca.crt
+    volumes:
+      # settings, services, widgets, ... written by homepage.yml
+      - ./config:/app/config:ro
+      - ${TLS_DIR}/ca.crt:/etc/stack-tls/ca.crt:ro
+      # Disk use is shown for the file system a path is on, so empty
+      # folders stand in for the system disk and Docker's data disk
+      - ${SYSTEM_DISK_DIR}:/mnt/system:ro
+      - docker-disk:/mnt/docker:ro
+    networks:
+      - proxy
+      - docker-api
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: proxy
+      traefik.http.routers.homepage.rule: Host(`${HOMEPAGE_HOST}`)
+      traefik.http.routers.homepage.entrypoints: websecure
+      traefik.http.services.homepage.loadbalancer.server.port: "3000"
+
+  # Read-only slice of the Docker API (container list, status, stats) for
+  # Homepage. The real socket gives full control of the server.
+  docker-proxy:
+    image: ghcr.io/tecnativa/docker-socket-proxy:${SOCKET_PROXY_VERSION}
+    restart: unless-stopped
+    environment:
+      CONTAINERS: "1"
+      POST: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker-api
+
+volumes:
+  # Lives in Docker's data root (stays empty)
+  docker-disk:
+
+networks:
+  proxy:
+    external: true
+  # Only Homepage and docker-proxy, no way out
+  docker-api:
+    internal: true

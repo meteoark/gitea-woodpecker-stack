@@ -12,6 +12,11 @@ services:
       WOODPECKER_GITEA_SECRET: ${WOODPECKER_GITEA_SECRET}
       WOODPECKER_AGENT_SECRET: ${WOODPECKER_AGENT_SECRET}
       WOODPECKER_PLUGINS_PRIVILEGED: ${WOODPECKER_PLUGINS_PRIVILEGED}
+      # Every step gets these: tools that bring their own CA list (curl
+      # images, Node, Python requests) use the host's bundle instead, which
+      # the agent mounts into each step and which includes the private CA.
+      WOODPECKER_ENVIRONMENT: >-
+        SSL_CERT_FILE:/etc/ssl/certs/ca-certificates.crt,CURL_CA_BUNDLE:/etc/ssl/certs/ca-certificates.crt,NODE_EXTRA_CA_CERTS:/etc/ssl/certs/ca-certificates.crt,REQUESTS_CA_BUNDLE:/etc/ssl/certs/ca-certificates.crt
       # stacks/postgres, on the db network
       WOODPECKER_DATABASE_DRIVER: postgres
       WOODPECKER_DATABASE_DATASOURCE: postgres://woodpecker:${WOODPECKER_DB_PASSWORD}@postgres:5432/woodpecker?sslmode=disable

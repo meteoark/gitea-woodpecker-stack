@@ -2,7 +2,8 @@
 # handed to Woodpecker as a global secret that every repo can use:
 #   from_secret: gitea_token    (name: ci_token_secret)
 # The token belongs to ci_token_user, a bot user created here unless it is the
-# admin. Runs after gitea.yml and woodpecker.yml.
+# admin. Also the ntfy publish token as global secret ntfy_token
+# (ntfy_ci_secret). Runs after gitea.yml, woodpecker.yml and ntfy.yml.
 #   ansible-playbook ci-token.yml
 #
 # Woodpecker never shows a secret's value again, so the secret's note records
@@ -206,5 +207,33 @@
           Authorization: "Bearer {{ wp_token.content }}"
         body_format: json
         body: "{{ settings | combine(fresh if token else {}) }}"
+      changed_when: true
+      no_log: true
+
+    # --- ntfy publish token (from the vault, see ntfy.yml) as a second global
+    # secret, for messages from pipelines (e.g. "pipeline failed")
+    - name: Woodpecker global secret {{ ntfy_ci_secret }}
+      when: >-
+        ntfy_enabled and (
+          ntfy_secret is not defined or ntfy_secret == {}
+          or ('ends in ' ~ ntfy_publish_token[-8:]) not in ntfy_secret.note | default('')
+          or ntfy_secret.events | sort != ci_token_events | sort
+          or ntfy_secret.images | default([], true) | length > 0)
+      vars:
+        ntfy_secret: "{{ wp_secrets.json | selectattr('name', 'eq', ntfy_ci_secret) | first | default({}) }}"
+      ansible.builtin.uri:
+        url: "{{ woodpecker_url }}/api/secrets{{ ('/' ~ ntfy_ci_secret) if ntfy_secret else '' }}"
+        method: "{{ 'PATCH' if ntfy_secret else 'POST' }}"
+        headers:
+          Authorization: "Bearer {{ wp_token.content }}"
+        body_format: json
+        body:
+          name: "{{ ntfy_ci_secret }}"
+          value: "{{ ntfy_publish_token }}"
+          events: "{{ ci_token_events }}"
+          images: []
+          note: >-
+            ntfy token of {{ ntfy_publish_user }} (may only send), ends in {{ ntfy_publish_token[-8:] }}.
+            Managed by Ansible (ci-token.yml): edits are overwritten.
       changed_when: true
       no_log: true

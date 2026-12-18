@@ -1,0 +1,210 @@
+# Homepage (start page) from stacks/homepage at https://<homepage_host>: links
+# to every service with container status, CPU, memory and disk use.
+# The config is generated from the inventory; Homepage reads it on each page
+# load, so no restart is needed.
+#   ansible-playbook homepage.yml
+- name: Homepage
+  hosts: ci
+  become: true
+
+  vars:
+    system_disk_dir: /var/lib/stack-homepage/system-disk
+    # Services the playbooks set up, in Homepage's services.yaml format.
+    # "container" is <stack>-<service>-1: its dot shows running/healthy,
+    # a click on it CPU, memory and network.
+    # Apps: what people open
+    apps_gitea:
+      - Gitea:
+          href: "https://{{ gitea_host }}"
+          icon: gitea.png
+          description: Git repositories and container registry
+          server: local
+          container: gitea-gitea-1
+      - Woodpecker CI:
+          href: "https://{{ woodpecker_host }}"
+          icon: woodpecker-ci.png
+          description: Pipelines
+          server: local
+          container: woodpecker-server-1
+    apps_ntfy:
+      - ntfy:
+          href: "https://{{ ntfy_host }}"
+          icon: ntfy.png
+          description: Notifications
+          server: local
+          container: ntfy-ntfy-1
+    # Infrastructure: what keeps the apps running
+    infrastructure:
+      - Traefik:
+          href: "https://{{ traefik_host }}/traefik/dashboard/"
+          icon: traefik.png
+          description: Reverse proxy, HTTPS
+          server: local
+          container: traefik-traefik-1
+      - Postgres:
+          icon: postgres.png
+          description: Database
+          server: local
+          container: postgres-postgres-1
+      - Woodpecker agent:
+          icon: woodpecker-ci.png
+          description: Runs pipeline steps
+          server: local
+          container: woodpecker-agent-1
+      - Docker proxy:
+          icon: docker.png
+          description: Read-only Docker API for this page
+          server: local
+          container: homepage-docker-proxy-1
+    homepage_builtin_services:
+      - Apps: "{{ apps_gitea + (apps_ntfy if ntfy_enabled else []) }}"
+      - Infrastructure: "{{ infrastructure }}"
+
+  tasks:
+    - name: Homepage turned off
+      when: not homepage_enabled
+      block:
+        - name: Stack directory present?
+          ansible.builtin.stat:
+            path: "{{ homepage_dir }}/compose.yaml"
+          register: homepage_compose
+
+        - name: Homepage stopped (files are kept)
+          when: homepage_compose.stat.exists
+          community.docker.docker_compose_v2:
+            project_src: "{{ homepage_dir }}"
+            state: absent
+
+        - name: Nothing more to do
+          ansible.builtin.meta: end_host
+
+    - name: Stack directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ homepage_dir }}"
+        - "{{ homepage_dir }}/config"
+        - "{{ system_disk_dir }}"
+
+    - name: Stack files
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/stacks/homepage/"
+        dest: "{{ homepage_dir }}/"
+        mode: "0644"
+
+    - name: .env
+      ansible.builtin.copy:
+        dest: "{{ homepage_dir }}/.env"
+        mode: "0600"
+        content: |
+          HOMEPAGE_VERSION={{ homepage_version }}
+          SOCKET_PROXY_VERSION={{ homepage_socket_proxy_version }}
+          HOMEPAGE_HOST={{ homepage_host }}
+          TLS_DIR={{ tls_dir }}
+          SYSTEM_DISK_DIR={{ system_disk_dir }}
+          TZ={{ timezone }}
+          {% if homepage_auth %}
+          TRAEFIK_DASHBOARD_USERS='{{ traefik_dashboard_users }}'
+          {% endif %}
+      no_log: true
+
+    # Docker's data gets its own disk bar only if it is on another file system
+    - name: File systems of / and the Docker data root
+      ansible.builtin.command: stat -c %d / {{ docker_data_root }}
+      register: disk_ids
+      changed_when: false
+
+    # Read-only mount: files Homepage would otherwise create on its own
+    # (as examples) exist, empty where not used
+    - name: Homepage config
+      ansible.builtin.copy:
+        dest: "{{ homepage_dir }}/config/{{ item.name }}"
+        mode: "0644"
+        content: "{{ item.content }}"
+      loop_control:
+        label: "{{ item.name }}"
+      loop:
+        - name: settings.yaml
+          content: |
+            # Written by homepage.yml: edits are overwritten.
+            title: {{ homepage_title | to_json }}
+            theme: dark
+            color: slate
+            headerStyle: clean
+            statusStyle: dot
+            target: _blank
+            # The server may have no internet access: no GitHub release lookups
+            disableUpdateCheck: true
+            layout:
+              Apps:
+                style: row
+                columns: 3
+              Infrastructure:
+                style: row
+                columns: 4
+        - name: services.yaml
+          content: |
+            # Written by homepage.yml: edits are overwritten.
+            {{ (homepage_builtin_services + homepage_extra_services) | ansible.builtin.to_nice_yaml(indent=2, sort_keys=false) }}
+        - name: widgets.yaml
+          content: |
+            # Written by homepage.yml: edits are overwritten.
+            # CPU and memory are the host's (read from /proc).
+            - resources:
+                label: Server
+                cpu: true
+                memory: true
+                uptime: true
+            - resources:
+                label: System disk
+                disk: /mnt/system
+            {% if disk_ids.stdout_lines | unique | length > 1 %}
+            - resources:
+                label: Docker data
+                disk: /mnt/docker
+            {% endif %}
+            - datetime:
+                text_size: md
+                format:
+                  dateStyle: medium
+                  timeStyle: short
+        - name: docker.yaml
+          content: |
+            # Written by homepage.yml: the docker-proxy container of this stack
+            local:
+              host: docker-proxy
+              port: 2375
+        - name: bookmarks.yaml
+          content: "{{ homepage_bookmarks | ansible.builtin.to_nice_yaml(indent=2) if homepage_bookmarks else '[]\n' }}"
+        - name: custom.css
+          content: ""
+        - name: custom.js
+          content: ""
+        - name: kubernetes.yaml
+          content: ""
+        - name: proxmox.yaml
+          content: ""
+
+    - name: Start Homepage
+      community.docker.docker_compose_v2:
+        project_src: "{{ homepage_dir }}"
+        files: "{{ ['compose.yaml'] + (['compose.auth.yaml'] if homepage_auth else []) }}"
+        state: present
+        pull: missing
+        # Picks up a login switched on or off
+        remove_orphans: true
+      register: homepage_up
+      until: homepage_up is succeeded
+      retries: 5
+      delay: 10
+
+    - name: Homepage answers through Traefik
+      ansible.builtin.uri:
+        url: "https://{{ homepage_host }}/"
+        status_code: "{{ [401] if homepage_auth else [200] }}"
+      register: home
+      until: home.status == (401 if homepage_auth else 200)
+      retries: 40
+      delay: 3

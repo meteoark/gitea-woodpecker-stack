@@ -1,0 +1,278 @@
+# ntfy (push notifications) from stacks/ntfy at https://<ntfy_host>.
+# Users, access and the publish token are written into server.yml (ntfy
+# "provisions" them at start). Password hashes and the web push keys are made
+# on the server once and kept in <ntfy_dir>/generated.json.
+#   ansible-playbook ntfy.yml
+- name: Ntfy
+  hosts: ci
+  become: true
+
+  vars:
+    ntfy_image: "binwiederhier/ntfy:{{ ntfy_version }}"
+    ntfy_url: "https://{{ ntfy_host }}"
+    state_file: "{{ ntfy_dir }}/generated.json"
+
+  tasks:
+    - name: Ntfy turned off
+      when: not ntfy_enabled
+      block:
+        - name: Stack directory present?
+          ansible.builtin.stat:
+            path: "{{ ntfy_dir }}/compose.yaml"
+          register: ntfy_compose
+
+        - name: Ntfy stopped (data volume and files are kept)
+          when: ntfy_compose.stat.exists
+          community.docker.docker_compose_v2:
+            project_src: "{{ ntfy_dir }}"
+            state: absent
+
+        - name: Nothing more to do
+          ansible.builtin.meta: end_host
+
+    - name: Secrets from the vault
+      ansible.builtin.assert:
+        that:
+          - ntfy_admin_password is defined
+          - ntfy_admin_password | length >= 12
+          - ntfy_publish_token is defined
+          - ntfy_publish_token is match('^tk_[a-z0-9]{29}$')
+        fail_msg: >-
+          Vault needs ntfy_admin_password (12+ characters) and ntfy_publish_token
+          ("tk_" + 29 lowercase letters/digits, e.g.
+          echo tk_$(LC_ALL=C tr -dc a-z0-9 </dev/urandom | head -c 29)).
+          See inventory/vault.example.yml.
+        quiet: true
+
+    - name: Stack directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        mode: "{{ item.mode }}"
+      loop:
+        - {path: "{{ ntfy_dir }}", mode: "0755"}
+        - {path: "{{ ntfy_dir }}/config", mode: "0700"}
+
+    - name: Stack files
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/stacks/ntfy/"
+        dest: "{{ ntfy_dir }}/"
+        mode: "0644"
+
+    - name: .env
+      ansible.builtin.copy:
+        dest: "{{ ntfy_dir }}/.env"
+        mode: "0600"
+        content: |
+          NTFY_VERSION={{ ntfy_version }}
+          NTFY_HOST={{ ntfy_host }}
+          TZ={{ timezone }}
+
+    # --- Hashes and web push keys, made once
+    - name: Read generated.json
+      ansible.builtin.slurp:
+        src: "{{ state_file }}"
+      register: state_raw
+      failed_when: false
+      no_log: true
+
+    - name: Generated values so far
+      ansible.builtin.set_fact:
+        ntfy_state: "{{ (state_raw.content | b64decode | from_json) if state_raw.content is defined else {} }}"
+      no_log: true
+
+    # A changed vault password can't be compared with the stored hash
+    # (bcrypt, random salt), so ask the running ntfy instead. Right after a
+    # restart Traefik answers 404 for a few seconds: wait for a real answer.
+    # Anything but 200 (also ntfy not running) means: hash again.
+    - name: Admin password still valid?
+      when: ntfy_state.admin_hash is defined
+      ansible.builtin.uri:
+        url: "{{ ntfy_url }}/v1/account"
+        user: "{{ ntfy_admin_user }}"
+        password: "{{ ntfy_admin_password }}"
+        force_basic_auth: true
+        status_code: [200, 401]
+      register: admin_check
+      until: admin_check.status | default(0) in [200, 401]
+      retries: 20
+      delay: 3
+      failed_when: false
+      no_log: true
+
+    - name: Pull the ntfy image (for its hash and key commands)
+      community.docker.docker_image_pull:
+        name: "{{ ntfy_image }}"
+        pull: not_present
+      register: ntfy_pull
+      until: ntfy_pull is succeeded
+      retries: 5
+      delay: 10
+
+    - name: Hash the admin password
+      when: >-
+        ntfy_state.admin_hash is not defined
+        or admin_check.status | default(0) != 200
+        or ntfy_state.admin_user | default('') != ntfy_admin_user
+      ansible.builtin.command:
+        cmd: docker run --rm -i --network none {{ ntfy_image }} user hash
+        stdin: "{{ ntfy_admin_password }}\n{{ ntfy_admin_password }}"
+      register: admin_hash
+      changed_when: true
+      no_log: true
+
+    # Nobody logs in as the publisher (it has the token), but ntfy wants a password
+    - name: Hash a random publisher password
+      when: ntfy_state.publisher_hash is not defined
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail;
+          pw=$(openssl rand -hex 24);
+          printf '%s\n%s\n' "$pw" "$pw" | docker run --rm -i --network none {{ ntfy_image }} user hash
+        executable: /bin/bash
+      register: publisher_hash
+      changed_when: true
+      no_log: true
+
+    - name: Web push keys
+      when: ntfy_state.web_push_public_key is not defined
+      ansible.builtin.command: docker run --rm --network none {{ ntfy_image }} webpush keys
+      register: web_push_keys
+      changed_when: true
+      no_log: true
+
+    - name: Save generated.json
+      when: admin_hash is changed or publisher_hash is changed or web_push_keys is changed
+      vars:
+        hash_re: '(\$2[aby]\$\d\d\$[./A-Za-z0-9]{53})'
+        new:
+          admin_user: "{{ ntfy_admin_user }}"
+          admin_hash: >-
+            {{ (admin_hash.stdout | regex_search(hash_re, '\1') | first)
+               if admin_hash is changed else ntfy_state.admin_hash }}
+          publisher_hash: >-
+            {{ (publisher_hash.stdout | regex_search(hash_re, '\1') | first)
+               if publisher_hash is changed else ntfy_state.publisher_hash }}
+          web_push_public_key: >-
+            {{ (web_push_keys.stdout | regex_search('web-push-public-key: (\S+)', '\1') | first)
+               if web_push_keys is changed else ntfy_state.web_push_public_key }}
+          web_push_private_key: >-
+            {{ (web_push_keys.stdout | regex_search('web-push-private-key: (\S+)', '\1') | first)
+               if web_push_keys is changed else ntfy_state.web_push_private_key }}
+      block:
+        - name: Write generated.json
+          ansible.builtin.copy:
+            dest: "{{ state_file }}"
+            mode: "0600"
+            content: "{{ new | to_nice_json }}\n"
+          no_log: true
+
+        - name: Generated values now
+          ansible.builtin.set_fact:
+            ntfy_state: "{{ new }}"
+          no_log: true
+
+    # --- Server config
+    - name: Write server.yml
+      ansible.builtin.copy:
+        dest: "{{ ntfy_dir }}/config/server.yml"
+        mode: "0600"
+        content: |
+          # Written by ntfy.yml: edits are overwritten.
+          base-url: "{{ ntfy_url }}"
+          listen-http: ":80"
+          # Traefik in front: the client's address is in X-Forwarded-For
+          behind-proxy: true
+
+          cache-file: /var/lib/ntfy/cache.db
+          cache-duration: "{{ ntfy_cache_duration }}"
+          attachment-cache-dir: /var/lib/ntfy/attachments
+
+          # Login required. Users, access and tokens below are created at
+          # start and removed again when they disappear from this file.
+          auth-file: /var/lib/ntfy/user.db
+          auth-default-access: deny-all
+          enable-login: true
+          enable-signup: false
+          auth-users:
+            - "{{ ntfy_admin_user }}:{{ ntfy_state.admin_hash }}:admin"
+            - "{{ ntfy_publish_user }}:{{ ntfy_state.publisher_hash }}:user"
+          auth-access:
+            - "{{ ntfy_publish_user }}:*:write-only"
+          auth-tokens:
+            - "{{ ntfy_publish_user }}:{{ ntfy_publish_token }}:Ansible (Woodpecker and other senders)"
+          {% if ntfy_web_push %}
+
+          web-push-public-key: "{{ ntfy_state.web_push_public_key }}"
+          web-push-private-key: "{{ ntfy_state.web_push_private_key }}"
+          web-push-file: /var/lib/ntfy/webpush.db
+          web-push-email-address: "{{ ntfy_web_push_email }}"
+          {% endif %}
+      notify: Restart ntfy
+      no_log: true
+
+    - name: Start ntfy
+      community.docker.docker_compose_v2:
+        project_src: "{{ ntfy_dir }}"
+        state: present
+        pull: missing
+      register: ntfy_up
+      until: ntfy_up is succeeded
+      retries: 5
+      delay: 10
+
+    - name: Apply config changes now
+      ansible.builtin.meta: flush_handlers
+
+    # --- Prove it works
+    - name: Ntfy healthy through Traefik
+      ansible.builtin.uri:
+        url: "{{ ntfy_url }}/v1/health"
+      register: health
+      until: health.status == 200
+      retries: 40
+      delay: 3
+
+    - name: Admin login works
+      ansible.builtin.uri:
+        url: "{{ ntfy_url }}/v1/account"
+        user: "{{ ntfy_admin_user }}"
+        password: "{{ ntfy_admin_password }}"
+        force_basic_auth: true
+      register: admin_login
+      until: admin_login.status == 200
+      retries: 10
+      delay: 3
+      no_log: true
+
+    - name: Publish token belongs to {{ ntfy_publish_user }}
+      ansible.builtin.uri:
+        url: "{{ ntfy_url }}/v1/account"
+        headers:
+          Authorization: "Bearer {{ ntfy_publish_token }}"
+      register: publisher_account
+      until: publisher_account.status == 200
+      retries: 10
+      delay: 3
+      failed_when: publisher_account.json.username | default('') != ntfy_publish_user
+      no_log: true
+
+    - name: Anonymous users can't send
+      ansible.builtin.uri:
+        url: "{{ ntfy_url }}/ansible-check"
+        method: POST
+        body: "anonymous"
+        status_code: 403
+      register: anon_post
+      until: anon_post.status == 403
+      retries: 10
+      delay: 3
+
+  handlers:
+    # A just-created container already read the new config
+    - name: Restart ntfy
+      when: ntfy_up is defined and ntfy_up is not changed
+      ansible.builtin.command: docker compose restart ntfy
+      args:
+        chdir: "{{ ntfy_dir }}"
+      changed_when: true

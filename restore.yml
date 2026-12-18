@@ -93,11 +93,11 @@
       changed_when: false
 
     # --- From here on the server's data is replaced
-    - name: Stop Woodpecker and Gitea
+    - name: Stop Woodpecker, Gitea and ntfy
       ansible.builtin.command:
         cmd: docker compose stop
         chdir: "{{ item }}"
-      loop: ["{{ woodpecker_dir }}", "{{ gitea_dir }}"]
+      loop: "{{ [woodpecker_dir, gitea_dir] + ([ntfy_dir] if ntfy_enabled else []) }}"
       changed_when: true
 
     - name: Empty databases
@@ -142,11 +142,23 @@
         mode: "0600"
       failed_when: false
 
-    - name: Start Gitea and Woodpecker
+    # ntfy's password hashes and web push keys: browsers that subscribed
+    # keep working only with the old keys. (Missing in backups made before
+    # ntfy was added: then ntfy.yml keeps the new ones.)
+    - name: Ntfy's generated values
+      when: ntfy_enabled
+      ansible.builtin.copy:
+        src: "{{ src }}/stacks/ntfy/generated.json"
+        dest: "{{ ntfy_dir }}/generated.json"
+        remote_src: true
+        mode: "0600"
+      failed_when: false
+
+    - name: Start Gitea, Woodpecker and ntfy
       ansible.builtin.command:
         cmd: docker compose start
         chdir: "{{ item }}"
-      loop: ["{{ gitea_dir }}", "{{ woodpecker_dir }}"]
+      loop: "{{ [gitea_dir, woodpecker_dir] + ([ntfy_dir] if ntfy_enabled else []) }}"
       changed_when: true
 
     - name: Remove the staging folder

@@ -2,7 +2,8 @@
 
 Ansible that turns a fresh Linux server into a self-hosted git + CI box:
 
-**Docker → Traefik → Postgres → Gitea → Woodpecker CI**, with HTTPS from your own private CA.
+**Docker → Traefik → Postgres → Gitea → Woodpecker CI**, plus ntfy for
+notifications and a Homepage start page, with HTTPS from your own private CA.
 
 > Status: work in progress. Not yet tested end to end.
 
@@ -17,9 +18,11 @@ Ansible that turns a fresh Linux server into a self-hosted git + CI box:
 |---|---|
 | `git.<base_domain>` | Gitea (web, git over HTTPS, container registry) |
 | `ci.<base_domain>` | Woodpecker CI, login through Gitea |
+| `home.<base_domain>` | Homepage: start page with links, container status, CPU/memory/disk |
+| `ntfy.<base_domain>` | ntfy: push notifications (browser, phone), login required |
 | `traefik.<base_domain>/traefik/` | Traefik dashboard (password protected) |
 
-All three go through Traefik on ports 80/443 of the server. The playbook
+All of them go through Traefik on ports 80/443 of the server. The playbook
 creates the OAuth app in Gitea that Woodpecker logs in with, and a Gitea token
 that every pipeline can use (see [Pipelines: the `gitea_token`
 secret](#pipelines-the-gitea_token-secret)).
@@ -50,12 +53,12 @@ certificates.
 
 ## DNS: up to you
 
-Clients must resolve `git.`, `ci.` and `traefik.<base_domain>` to the server's
-IP. Any of these works:
+Clients must resolve `git.`, `ci.`, `home.`, `ntfy.` and `traefik.<base_domain>`
+to the server's IP. Any of these works:
 
 - **Hosts file** on each client (fine for testing):
   ```
-  192.0.2.10  git.example.internal  ci.example.internal  traefik.example.internal
+  192.0.2.10  git.example.internal  ci.example.internal  home.example.internal  ntfy.example.internal  traefik.example.internal
   ```
   On Windows: `C:\Windows\System32\drivers\etc\hosts`, edited as administrator.
 - **Your router's local DNS** (for example UniFi, OpenWrt, Pi-hole).
@@ -203,6 +206,117 @@ the way a browser does, and on the first run it presses "Authorize" on Gitea's
 consent page for you. Two-factor authentication on the admin account would
 break this.
 
+## Notifications: ntfy
+
+[ntfy](https://ntfy.sh) runs at `https://ntfy.<base_domain>`. Messages are
+sent to a *topic* (any name, e.g. `ci`) with a plain HTTP POST; whoever
+subscribed to the topic gets them in the browser or the phone app.
+
+Login is required; anonymous visitors can't read or send anything:
+
+- **`admin`** (`ntfy_admin_user`), password `ntfy_admin_password` from the
+  vault: for the web app and the phone app. May do everything.
+- **`publisher`**: may only send, to any topic, with the token
+  `ntfy_publish_token` from the vault. Woodpecker gets it as the global
+  secret `ntfy_token`.
+
+Users, rights and the token are written into ntfy's config file from the
+inventory; changes made in ntfy's web app to these are overwritten. To change
+the admin password, change it in the vault and run the playbook again.
+
+ntfy has its own login screen, so it does not sit behind Traefik's basic auth
+like the dashboard: the web and phone apps send their own login with every
+request.
+
+### In the browser
+
+Open `https://ntfy.<base_domain>`, log in and subscribe to a topic (e.g.
+`ci`). Then, once per browser: **Settings → Background notifications →
+enabled**, and allow notifications when the browser asks. Without that,
+notifications only show up while the ntfy tab is open.
+
+That part (web push) is delivered through the browser maker's push service
+(Google for Chrome/Edge, Mozilla for Firefox), so the **server needs outbound
+internet access**. Only "something new for you" goes through them, encrypted;
+without internet, notifications still appear while the ntfy tab is open.
+Switch web push off with `ntfy_web_push: false`.
+
+### On a phone (Android)
+
+Not tested here yet. In the [ntfy app](https://docs.ntfy.sh/subscribe/phone/):
+
+1. Settings → **Manage certificates** (or "Certificates"): add
+   `<base_domain>-ca.crt`. Android apps don't trust CAs installed in the
+   system settings unless the app opts in; the in-app import works.
+2. Settings → **Manage users**: add `https://ntfy.<base_domain>` with the
+   admin login.
+3. Subscribe to the topic with "Use another server" → `https://ntfy.<base_domain>`.
+
+The phone needs to reach the server (same network or VPN) and resolve its
+names. Away from that network, no messages arrive. iPhones need ntfy.sh as a
+relay for instant delivery (`upstream-base-url`), which this setup does not
+configure.
+
+### Failed pipelines
+
+Woodpecker has no notification settings of its own: add a step that runs only
+when the pipeline failed. Every repo can use the `ntfy_token` secret:
+
+```yaml
+steps:
+  # ... your steps ...
+
+  - name: notify
+    image: curlimages/curl:8.24.0
+    environment:
+      NTFY_TOKEN:
+        from_secret: ntfy_token
+    commands:
+      - >-
+        curl -sS --fail-with-body
+        -H "Authorization: Bearer $NTFY_TOKEN"
+        -H "Title: $CI_REPO: pipeline #$CI_PIPELINE_NUMBER failed"
+        -H "Tags: x"
+        -H "Click: $CI_PIPELINE_URL"
+        -d "$CI_COMMIT_BRANCH: $CI_COMMIT_MESSAGE"
+        https://ntfy.example.internal/ci
+    when:
+      status: failure
+```
+
+Pipeline steps trust the private CA: the agent mounts the server's CA bundle
+into each step, and Woodpecker sets `SSL_CERT_FILE`, `CURL_CA_BUNDLE`,
+`NODE_EXTRA_CA_CERTS` and `REQUESTS_CA_BUNDLE` to it for tools that bring
+their own list.
+
+From anywhere else (scripts, cron jobs, other servers):
+
+```bash
+curl -H "Authorization: Bearer tk_..." -d "Disk almost full" https://ntfy.example.internal/server
+```
+
+## Start page: Homepage
+
+[Homepage](https://gethomepage.dev) at `https://home.<base_domain>` shows a
+link to every service ("Apps": Gitea, Woodpecker, ntfy; below them the
+"Infrastructure" that runs them) with its container status (running,
+healthy; click the dot for CPU/memory), plus the server's CPU, memory, uptime
+and disk use (the system disk, and Docker's data disk if that is a separate
+one).
+
+Its config is generated from the inventory on every run; edits on the server
+are overwritten. Add your own services with `homepage_extra_services` and
+links with `homepage_bookmarks` (in Homepage's own format, see
+`inventory/group_vars/all.yml`).
+
+Homepage has no login. By default anyone who reaches the server sees the page
+(links and status, no secrets). `homepage_auth: true` puts it behind the
+Traefik dashboard's login. Homepage reads Docker through a read-only proxy
+(container list and stats only), not the Docker socket itself.
+
+Switch either off with `ntfy_enabled: false` or `homepage_enabled: false`
+(the container stops, the data is kept).
+
 ## Backups (optional)
 
 Off by default. Switch on with `backup_enabled: true` under your host in
@@ -214,11 +328,11 @@ deletes old ones by a rule.
 Every night (`backup_schedule`, default 02:30) the server:
 
 1. dumps the `woodpecker` database,
-2. stops Gitea, dumps the `gitea` database and copies Gitea's data volume
-   (repos, LFS, container registry, attachments, its `app.ini` with internal
-   keys) plus Woodpecker's volumes, `/srv/stacks` and the certificates into
-   the restic repository, then starts Gitea again: a few seconds offline,
-   so repos, registry and database are saved in one consistent state,
+2. stops Gitea and ntfy, dumps the `gitea` database and copies Gitea's data
+   volume (repos, LFS, container registry, attachments, its `app.ini` with
+   internal keys) plus Woodpecker's and ntfy's volumes, `/srv/stacks` and the
+   certificates into the restic repository, then starts both again: a few
+   seconds offline, so everything is saved in one consistent state,
 3. deletes old backups: kept are the last 7 daily, 4 weekly and 6 monthly
    (`backup_keep_*`),
 4. checks the repository and reads back 2% of it (`backup_check_read_data`).
@@ -286,7 +400,7 @@ scripts/make-ca.sh ci test.internal
 ansible-playbook site.yml --limit ubuntu24      # sudo password: just press Enter
 ```
 
-Point `git.test.internal`, `ci.test.internal` and `traefik.test.internal` at
+Point `git.`, `ci.`, `home.`, `ntfy.` and `traefik.test.internal` at
 the VM's IP in your hosts file (e.g. `192.168.56.24`). `vagrant destroy -f
 ubuntu24` starts over.
 

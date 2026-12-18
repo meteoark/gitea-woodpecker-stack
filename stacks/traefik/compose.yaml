@@ -38,17 +38,20 @@ services:
       - traefik-server-default-cert-key
     networks:
       proxy:
-        # Containers on the proxy network (Gitea, Woodpecker) reach each other
-        # by their public names through Traefik, whatever DNS the clients use.
+        # Containers on the proxy network (Gitea, Woodpecker, ...) reach each
+        # other by their public names through Traefik, whatever DNS the clients use.
         aliases:
           - ${GITEA_HOST}
           - ${WOODPECKER_HOST}
-      # Woodpecker build containers (clone step, builds) find the server's
-      # names here too, and reach nothing but Traefik on this network.
+          - ${NTFY_HOST}
+          - ${HOMEPAGE_HOST}
+      # Woodpecker build containers (clone step, builds, ntfy messages) find
+      # the server's names here too, and reach nothing but Traefik on this network.
       ci-builds:
         aliases:
           - ${GITEA_HOST}
           - ${WOODPECKER_HOST}
+          - ${NTFY_HOST}
     labels:
       traefik.enable: "true"
       traefik.http.routers.traefik.rule: Host(`${TRAEFIK_HOST}`) && PathPrefix(`/traefik`)
