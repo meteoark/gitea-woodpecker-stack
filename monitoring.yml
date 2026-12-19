@@ -18,6 +18,13 @@
     logs_drilldown_id: grafana-lokiexplore-app
     # grafana_admins as a JMESPath list of strings: ['a', 'b']
     grafana_admins_list: "[{{ grafana_admins | map('regex_replace', '^(.*)$', \"'\\1'\") | join(', ') }}]"
+    grafana_editors_org: "{{ grafana_editors_team.split(':')[0] }}"
+    grafana_editors_name: "{{ grafana_editors_team.split(':')[1] | default('') }}"
+    # Gitea sends the user's orgs and teams in the groups claim: "org", "org:team"
+    grafana_role_path: >-
+      contains({{ grafana_admins_list }}, preferred_username) && 'GrafanaAdmin'
+      {%- if grafana_editors_team %} || contains(groups || `[]`, '{{ grafana_editors_team }}') && 'Editor'{% endif %}
+       || '{{ grafana_default_role }}'
 
   tasks:
     - name: Monitoring turned off
@@ -45,6 +52,14 @@
         fail_msg: >-
           Vault needs grafana_admin_password (12+ characters, e.g. openssl rand -hex 16).
           See inventory/vault.example.yml.
+        quiet: true
+
+    - name: Editor team setting is "org:team" or empty
+      ansible.builtin.assert:
+        that: grafana_editors_team == '' or grafana_editors_team is regex('^[A-Za-z0-9_.-]+:[a-z0-9_.-]+$')
+        fail_msg: >-
+          grafana_editors_team must look like "grafana:editors" (Gitea org, colon,
+          team name in lower case), or be empty.
         quiet: true
 
     - name: Stack directories
@@ -113,6 +128,15 @@
         oauth_redirect_uris: ["{{ grafana_url }}/login/generic_oauth"]
         oauth_file: "{{ monitoring_dir }}/grafana-oauth.json"
 
+    - name: Gitea team for Grafana editors
+      when: grafana_editors_team | length > 0
+      ansible.builtin.include_tasks: tasks/gitea-team.yml
+      vars:
+        team_org: "{{ grafana_editors_org }}"
+        team_name: "{{ grafana_editors_name }}"
+        team_org_description: Grafana access (team editors = Grafana Editor)
+        team_description: Grafana Editors (Explore, Drilldown, own dashboards)
+
     - name: Write grafana.ini
       ansible.builtin.copy:
         dest: "{{ monitoring_dir }}/grafana/grafana.ini"
@@ -139,21 +163,22 @@
           default_theme = dark
 
           ; Login with a Gitea account. Admin rights for grafana_admins,
-          ; grafana_default_role for everyone else.
+          ; Editor for the Gitea team {{ grafana_editors_team or '(none)' }},
+          ; grafana_default_role for everyone else. Set again at every login.
           [auth.generic_oauth]
           enabled = true
           name = Gitea
           allow_sign_up = true
           client_id = {{ oauth_app.client_id }}
           client_secret = {{ oauth_app.client_secret }}
-          scopes = openid profile email
+          scopes = openid profile email groups
           auth_url = https://{{ gitea_host }}/login/oauth/authorize
           token_url = https://{{ gitea_host }}/login/oauth/access_token
           api_url = https://{{ gitea_host }}/login/oauth/userinfo
           use_pkce = true
           login_attribute_path = preferred_username
           email_attribute_path = email
-          role_attribute_path = contains({{ grafana_admins_list }}, preferred_username) && 'GrafanaAdmin' || '{{ grafana_default_role }}'
+          role_attribute_path = {{ grafana_role_path }}
           role_attribute_strict = true
           allow_assign_grafana_admin = true
 

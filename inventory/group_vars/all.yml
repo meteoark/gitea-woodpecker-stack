@@ -166,9 +166,16 @@ prometheus_retention: 30d
 prometheus_retention_size: 5GB
 loki_retention: 14d
 grafana_admin_user: admin
-# Gitea users who become Grafana admins on login; every other Gitea user gets
-# grafana_default_role: Viewer (sees dashboards and logs), Editor, or None (no access)
+# Grafana role on each login through Gitea:
+# - Gitea users in grafana_admins: Grafana admin
+# - members of the Gitea team grafana_editors_team ("org:team"): Editor, which
+#   adds Explore and Drilldown (free log and metric search) and own dashboards
+# - every other Gitea user: grafana_default_role, Viewer (sees dashboards,
+#   not Explore or Drilldown), Editor, or None (no access)
+# monitoring.yml creates the team's org (private) and the team if missing.
+# Empty grafana_editors_team: no Editor team.
 grafana_admins: ["{{ gitea_admin_user }}"]
+grafana_editors_team: "grafana:editors"
 grafana_default_role: Viewer
 # Alerts (only with ntfy_enabled): ntfy topic, and how often a still-firing
 # alert is sent again

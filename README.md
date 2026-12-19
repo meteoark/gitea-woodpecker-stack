@@ -347,11 +347,23 @@ Prometheus also reads Traefik (requests, response times, certificate
 expiry), Gitea and Woodpecker over an internal Docker network. Only Grafana
 is reachable from outside.
 
-**Login:** "Sign in with Gitea". Gitea users listed in `grafana_admins`
-(default: the Gitea admin) become Grafana admins; every other Gitea user gets
-`grafana_default_role` (default `Viewer`: may look at dashboards and logs;
-`None` keeps them out). Grafana's own `admin` login (password in the vault)
-works too, for when Gitea is down.
+**Login:** "Sign in with Gitea". The Grafana role is set again at every login:
+
+| Who (in Gitea) | Grafana role | Can |
+| --- | --- | --- |
+| Listed in `grafana_admins` (default: the Gitea admin) | Admin | everything |
+| Member of the team `grafana_editors_team` (default `grafana:editors`) | Editor | also Explore, Drilldown → Logs, own dashboards and alert rules |
+| Everyone else | `grafana_default_role` (default `Viewer`) | dashboards, incl. the Logs dashboard; `None` keeps them out |
+
+Grafana only lets Editors use Explore and Drilldown; in the free edition
+Viewers can't be given just that. The playbook creates the private Gitea org
+`grafana` and its team `editors` (no repositories) if they're missing. To
+make someone an Editor, add them in Gitea: **grafana** org → **Teams** →
+**editors** → add member. Removing them takes effect at their next Grafana
+login. To use a team you already have, set `grafana_editors_team:
+"<org>:<team>"` (team name in lower case); `""` turns the Editor team off.
+Grafana's own `admin` login (password in the vault) works too, for when
+Gitea is down.
 
 **Dashboards** (folder "Server"): Server, Containers, Services and Logs. They
 are provisioned from `stacks/monitoring/grafana/dashboards/` and can't be

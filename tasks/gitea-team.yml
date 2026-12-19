@@ -1,0 +1,58 @@
+# An org and a team in it in Gitea, created if missing (owner: gitea_admin_user).
+# The org is private; the team gets no repositories. Members are managed in
+# Gitea (org > Teams), never by Ansible.
+# Needs: team_org, team_name, team_org_description, team_description
+- name: Gitea org {{ team_org }}
+  ansible.builtin.uri:
+    url: "https://{{ gitea_host }}/api/v1/orgs/{{ team_org }}"
+    user: "{{ gitea_admin_user }}"
+    password: "{{ gitea_admin_password }}"
+    force_basic_auth: true
+    status_code: [200, 404]
+  register: team_org_get
+  no_log: true
+
+- name: Create Gitea org {{ team_org }}
+  when: team_org_get.status == 404
+  ansible.builtin.uri:
+    url: "https://{{ gitea_host }}/api/v1/orgs"
+    method: POST
+    user: "{{ gitea_admin_user }}"
+    password: "{{ gitea_admin_password }}"
+    force_basic_auth: true
+    body_format: json
+    body:
+      username: "{{ team_org }}"
+      description: "{{ team_org_description }}"
+      visibility: private
+    status_code: 201
+  changed_when: true
+  no_log: true
+
+- name: Teams of {{ team_org }}
+  ansible.builtin.uri:
+    url: "https://{{ gitea_host }}/api/v1/orgs/{{ team_org }}/teams?limit=50"
+    user: "{{ gitea_admin_user }}"
+    password: "{{ gitea_admin_password }}"
+    force_basic_auth: true
+  register: team_list
+  no_log: true
+
+- name: "Create Gitea team {{ team_org ~ ':' ~ team_name }}"
+  when: team_name | lower not in (team_list.json | map(attribute='name') | map('lower') | list)
+  ansible.builtin.uri:
+    url: "https://{{ gitea_host }}/api/v1/orgs/{{ team_org }}/teams"
+    method: POST
+    user: "{{ gitea_admin_user }}"
+    password: "{{ gitea_admin_password }}"
+    force_basic_auth: true
+    body_format: json
+    body:
+      name: "{{ team_name }}"
+      description: "{{ team_description }}"
+      permission: read
+      includes_all_repositories: false
+      units: [repo.code]
+    status_code: 201
+  changed_when: true
+  no_log: true
