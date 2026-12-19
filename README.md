@@ -14,6 +14,27 @@ HTTPS from your own private CA.
 - Gitea's built-in container registry is used for images
 - Server hardening (firewall, SSH, updates) is **not** done here: that's up to you
 
+## TL;DR
+
+On a fresh Ubuntu 24.04 / 26.04 or Debian 12 / 13 server, logged in as root
+or a user with sudo:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/meteoark/gitea-woodpecker-stack/main/bootstrap.sh | bash
+```
+
+It asks a few questions (domain, server IP, which extras you want), installs
+everything and prints the logins and what to set up on your own computer (DNS
+names, the CA certificate). Other ways to install, and what this one means for
+your secrets: [Setup](#setup).
+
+> **About this project:** a personal project, built for my own use and shared
+> as-is in case it helps someone. Most of the code and documentation was
+> written with an AI assistant (Claude Code), directed, reviewed and tested by
+> me on VMs (see Status above). It has had no outside review, comes with no
+> support, and the MIT license means no warranty: read it before you run it
+> on anything that matters.
+
 ## How it fits together
 
 | Name | Service |
@@ -72,7 +93,30 @@ don't need to set anything up for them.
 
 ## Setup
 
-### Quick: the installer
+### One line on the server (the TL;DR)
+
+The command from [TL;DR](#tldr) runs [`bootstrap.sh`](bootstrap.sh): it
+installs git (and python3 and openssl if missing), clones the latest release
+to `~/gitea-woodpecker-stack` and runs `./install.sh --local` there (the
+installer below). Run the same line again to move to the newest release and
+re-apply. `REF=<tag or branch>`, `DIR=<folder>` and `REPO_URL=<fork>` after
+the `|` change what it checks out and where, e.g. `| REF=v1.0.0 bash`.
+
+Piping a script from the internet into a shell means trusting it unread. If
+you'd rather read it first:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/meteoark/gitea-woodpecker-stack/main/bootstrap.sh
+less bootstrap.sh
+bash bootstrap.sh
+```
+
+As with `--local`, the vault and the CA key then live only on that server:
+copy `~/gitea-woodpecker-stack/inventory/` somewhere else. For a server you
+keep, the installer from your own computer (`--remote`, below) is the better
+choice: the settings stay with you.
+
+### The installer
 
 ```bash
 git clone https://github.com/meteoark/gitea-woodpecker-stack.git && cd gitea-woodpecker-stack
@@ -94,36 +138,6 @@ to set up on client machines.
 Running `./install.sh` again re-applies the playbooks with the saved settings
 (for example after a `git pull`). Keep `inventory/` (settings, vault, CA): you
 need it, and the vault password, for every later run.
-
-### Quickest: one line on the server
-
-To try it out on a fresh VM, log in to it (as root or a user with sudo) and
-run:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/meteoark/gitea-woodpecker-stack/main/bootstrap.sh | bash
-```
-
-[`bootstrap.sh`](bootstrap.sh) installs git (and python3 and openssl if
-missing), clones the latest release to `~/gitea-woodpecker-stack` and runs
-`./install.sh --local` there. Run the same line again to move to the newest
-release and re-apply. `REF=<tag or branch>`, `DIR=<folder>` and
-`REPO_URL=<fork>` after the `|`
-change what it checks out and where, e.g. `| REF=v1.0.0 bash`.
-
-Piping a script from the internet into a shell means trusting it unread. If
-you'd rather read it first:
-
-```bash
-curl -fsSLO https://raw.githubusercontent.com/meteoark/gitea-woodpecker-stack/main/bootstrap.sh
-less bootstrap.sh
-bash bootstrap.sh
-```
-
-As with `--local`, the vault and the CA key then live only on that server:
-copy `~/gitea-woodpecker-stack/inventory/` somewhere else. For a server you
-keep, the installer from your own computer (`--remote`, above) is the better
-choice: the settings stay with you.
 
 ### By hand
 
