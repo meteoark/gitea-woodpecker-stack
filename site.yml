@@ -3,13 +3,23 @@
 # secrets), monitoring (if monitoring_enabled), Homepage and backups (if
 # backup_enabled).
 #   ansible-playbook site.yml
-- import_playbook: docker.yml
-- import_playbook: traefik.yml
-- import_playbook: postgres.yml
-- import_playbook: gitea.yml
-- import_playbook: woodpecker.yml
-- import_playbook: ntfy.yml
-- import_playbook: ci-token.yml
-- import_playbook: monitoring.yml
-- import_playbook: homepage.yml
-- import_playbook: backup.yml
+- name: Docker
+  ansible.builtin.import_playbook: docker.yml
+- name: Traefik and the server certificate
+  ansible.builtin.import_playbook: traefik.yml
+- name: Postgres
+  ansible.builtin.import_playbook: postgres.yml
+- name: Gitea
+  ansible.builtin.import_playbook: gitea.yml
+- name: Woodpecker CI
+  ansible.builtin.import_playbook: woodpecker.yml
+- name: Ntfy
+  ansible.builtin.import_playbook: ntfy.yml
+- name: CI secrets (Gitea and ntfy tokens)
+  ansible.builtin.import_playbook: ci-token.yml
+- name: Monitoring
+  ansible.builtin.import_playbook: monitoring.yml
+- name: Homepage
+  ansible.builtin.import_playbook: homepage.yml
+- name: Backups
+  ansible.builtin.import_playbook: backup.yml

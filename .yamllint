@@ -1,4 +1,8 @@
 extends: default
+# Downloaded collections and the installer's venv are not ours
+ignore: |
+  .ansible/
+  .venv/
 rules:
   line-length: {max: 140}
   document-start: disable

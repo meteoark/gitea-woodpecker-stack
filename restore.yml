@@ -167,4 +167,5 @@
         state: absent
 
 # Settings that depend on the data (OAuth client in Woodpecker's .env, CI token)
-- import_playbook: site.yml
+- name: Re-apply the setup (site.yml)
+  ansible.builtin.import_playbook: site.yml

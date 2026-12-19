@@ -21,7 +21,9 @@
         that: >-
           (ansible_facts['distribution'] == 'Ubuntu' and ansible_facts['distribution_version'] in ['24.04', '26.04'])
           or (ansible_facts['distribution'] == 'Debian' and ansible_facts['distribution_major_version'] in ['12', '13'])
-        fail_msg: "Supported: Ubuntu 24.04/26.04, Debian 12/13. Found {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}."
+        fail_msg: >-
+          Supported: Ubuntu 24.04/26.04, Debian 12/13.
+          Found {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}.
 
     - name: Check /srv
       ansible.builtin.stat:
@@ -58,7 +60,7 @@
         state: directory
         mode: "0755"
 
-    - name: containerd config (image data in {{ containerd_root }})
+    - name: Containerd config (image data in {{ containerd_root }})
       ansible.builtin.copy:
         dest: /etc/containerd/config.toml
         mode: "0644"
@@ -69,7 +71,7 @@
           disabled_plugins = ["io.containerd.grpc.v1.cri"]
       notify: Restart containerd
 
-    - name: daemon.json
+    - name: Docker daemon.json
       ansible.builtin.copy:
         content: "{{ daemon_json | to_nice_json(indent=2) }}\n"
         dest: /etc/docker/daemon.json
@@ -111,7 +113,7 @@
       register: docker_pin
 
     # state: latest = "the pinned version": installs/upgrades/downgrades to it
-    - name: Install Docker
+    - name: Install Docker  # noqa: package-latest (latest = the pinned version, see above)
       ansible.builtin.apt:
         name: [docker-ce, docker-ce-cli, docker-ce-rootless-extras, containerd.io, docker-buildx-plugin, docker-compose-plugin]
         state: latest
@@ -133,7 +135,7 @@
       loop: "{{ docker_users }}"
 
     # --- Nightly cleanup: pipelines leave images and build cache behind
-    - name: docker-prune service
+    - name: Prune service (docker-prune)
       ansible.builtin.copy:
         dest: /etc/systemd/system/docker-prune.service
         mode: "0644"
@@ -149,7 +151,7 @@
           ExecStart=/usr/bin/docker system prune --all --force --filter until={{ docker_prune_until }}
       notify: Reload systemd
 
-    - name: docker-prune timer
+    - name: Prune timer (docker-prune)
       ansible.builtin.copy:
         dest: /etc/systemd/system/docker-prune.timer
         mode: "0644"
@@ -169,7 +171,7 @@
     - name: Apply config changes now
       ansible.builtin.meta: flush_handlers
 
-    - name: docker-prune timer enabled
+    - name: Prune timer enabled (docker-prune)
       ansible.builtin.systemd_service:
         name: docker-prune.timer
         state: started
@@ -190,7 +192,7 @@
           - d.Driver == ('overlay2' if docker_legacy_storage else 'overlayfs')
         success_msg: "Docker {{ d.ServerVersion }} | root {{ d.DockerRootDir }} | storage {{ d.Driver }}"
 
-    - name: containerd uses {{ containerd_root }}
+    - name: Containerd uses {{ containerd_root }}
       ansible.builtin.command: containerd config dump
       register: ctrd
       changed_when: false

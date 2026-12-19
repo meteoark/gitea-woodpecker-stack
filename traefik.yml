@@ -45,7 +45,8 @@
         mode: "0644"
       register: system_ca
 
-    - name: Update system trust store
+    # Not a handler: the trust store must be current before the next tasks
+    - name: Update system trust store  # noqa: no-handler
       when: system_ca is changed
       ansible.builtin.command: update-ca-certificates
       changed_when: true
@@ -130,7 +131,7 @@
         mode: "0644"
       notify: Restart Traefik
 
-    - name: Client CA certificate on the control machine ({{ base_domain }}-ca.crt)
+    - name: Client CA certificate (<domain>-ca.crt) on the control machine
       delegate_to: localhost
       become: false
       ansible.builtin.copy:
