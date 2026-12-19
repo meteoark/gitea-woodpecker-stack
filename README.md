@@ -94,6 +94,35 @@ Running `./install.sh` again re-applies the playbooks with the saved settings
 (for example after a `git pull`). Keep `inventory/` (settings, vault, CA): you
 need it, and the vault password, for every later run.
 
+### Quickest: one line on the server
+
+To try it out on a fresh VM, log in to it (as root or a user with sudo) and
+run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/OWNER/gitea-woodpecker-stack/main/bootstrap.sh | bash
+```
+
+[`bootstrap.sh`](bootstrap.sh) installs git (and python3 and openssl if
+missing), clones this repo to `~/gitea-woodpecker-stack` and runs
+`./install.sh --local` there. Run the same line again to update the clone and
+re-apply. `REF=<tag>`, `DIR=<folder>` and `REPO_URL=<fork>` after the `|`
+change what it checks out and where, e.g. `| REF=v1.0.0 bash`.
+
+Piping a script from the internet into a shell means trusting it unread. If
+you'd rather read it first:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/OWNER/gitea-woodpecker-stack/main/bootstrap.sh
+less bootstrap.sh
+bash bootstrap.sh
+```
+
+As with `--local`, the vault and the CA key then live only on that server:
+copy `~/gitea-woodpecker-stack/inventory/` somewhere else. For a server you
+keep, the installer from your own computer (`--remote`, above) is the better
+choice: the settings stay with you.
+
 ### By hand
 
 On your machine (Linux, macOS or WSL) with Ansible installed:
