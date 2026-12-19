@@ -6,7 +6,8 @@ Ansible that turns a fresh Linux server into a self-hosted git + CI box:
 notifications, a Homepage start page and optional monitoring (Grafana), with
 HTTPS from your own private CA.
 
-> Status: work in progress. Not yet tested end to end.
+> Status: early (v0.1.0). Tested on fresh Ubuntu 24.04 / 26.04 and Debian
+> 12 / 13 VMs; not yet run on a long-lived server.
 
 - Supported servers: Ubuntu 24.04 / 26.04 LTS, Debian 12 / 13 (amd64)
 - Everything is pinned to exact versions; a second run changes nothing
@@ -74,7 +75,7 @@ don't need to set anything up for them.
 ### Quick: the installer
 
 ```bash
-git clone <this repo> && cd gitea-woodpecker-stack
+git clone https://github.com/meteoark/gitea-woodpecker-stack.git && cd gitea-woodpecker-stack
 ./install.sh
 ```
 
@@ -100,20 +101,21 @@ To try it out on a fresh VM, log in to it (as root or a user with sudo) and
 run:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/OWNER/gitea-woodpecker-stack/main/bootstrap.sh | bash
+curl -fsSL https://raw.githubusercontent.com/meteoark/gitea-woodpecker-stack/main/bootstrap.sh | bash
 ```
 
 [`bootstrap.sh`](bootstrap.sh) installs git (and python3 and openssl if
-missing), clones this repo to `~/gitea-woodpecker-stack` and runs
-`./install.sh --local` there. Run the same line again to update the clone and
-re-apply. `REF=<tag>`, `DIR=<folder>` and `REPO_URL=<fork>` after the `|`
+missing), clones the latest release to `~/gitea-woodpecker-stack` and runs
+`./install.sh --local` there. Run the same line again to move to the newest
+release and re-apply. `REF=<tag or branch>`, `DIR=<folder>` and
+`REPO_URL=<fork>` after the `|`
 change what it checks out and where, e.g. `| REF=v1.0.0 bash`.
 
 Piping a script from the internet into a shell means trusting it unread. If
 you'd rather read it first:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/OWNER/gitea-woodpecker-stack/main/bootstrap.sh
+curl -fsSLO https://raw.githubusercontent.com/meteoark/gitea-woodpecker-stack/main/bootstrap.sh
 less bootstrap.sh
 bash bootstrap.sh
 ```
@@ -128,7 +130,7 @@ choice: the settings stay with you.
 On your machine (Linux, macOS or WSL) with Ansible installed:
 
 ```bash
-git clone <this repo> && cd gitea-woodpecker-stack
+git clone https://github.com/meteoark/gitea-woodpecker-stack.git && cd gitea-woodpecker-stack
 git config core.hooksPath .githooks        # refuses unencrypted secrets in commits
 ansible-galaxy collection install -r requirements.yml
 

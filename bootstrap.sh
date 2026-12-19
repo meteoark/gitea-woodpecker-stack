@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # One-line install on a fresh server (Ubuntu 24.04/26.04, Debian 12/13):
 #
-#   curl -fsSL <raw URL of this file> | bash
+#   curl -fsSL https://raw.githubusercontent.com/meteoark/gitea-woodpecker-stack/main/bootstrap.sh | bash
 #
 # Installs git (and python3, openssl if missing), clones this repo to
 # ~/gitea-woodpecker-stack (or updates that clone) and runs
 # ./install.sh --local there. Run the same line again to update and re-apply.
 #
 # Settings, through environment variables (put them after "| "):
-#   REF=<tag or branch>   what to check out (default: see below)
+#   REF=<tag or branch>   what to check out (default: the latest release)
 #   DIR=<folder>          where the clone goes (default ~/gitea-woodpecker-stack)
 #   REPO_URL=<git URL>    clone from somewhere else (a fork, a mirror)
 #   e.g.  curl -fsSL <URL> | REF=main bash
@@ -18,9 +18,9 @@
 set -euo pipefail
 
 main() {
-  # TODO before publishing: the real URL, and REF pinned to a release tag
-  local repo_url=${REPO_URL:-https://github.com/OWNER/gitea-woodpecker-stack.git}
-  local ref=${REF:-main}
+  local repo_url=${REPO_URL:-https://github.com/meteoark/gitea-woodpecker-stack.git}
+  # The latest release: set to the new tag with each release
+  local ref=${REF:-v0.1.0}
   local dir=${DIR:-$HOME/gitea-woodpecker-stack}
 
   bold "gitea-woodpecker-stack bootstrap"
